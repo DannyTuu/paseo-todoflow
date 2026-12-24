@@ -3,6 +3,7 @@ import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
+  RECENT_TURN_LIMIT,
   aiApplyDiffRpc,
   aiDraftNewRpc,
   aiPreviewContextRpc,
@@ -1765,12 +1766,16 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     }
     const collectMode =
       input.mode === "sync" && targetAnchor?.syncedEpoch ? "incremental" : "initial";
+    // A sync without a baseline also uses initial collection, but must not skip unsynced turns.
+    const historyScope = input.mode === "new" ? input.historyScope ?? "recent" : undefined;
 
     let collected;
     try {
       collected = await collectIncrementalTurns(paseo, verifiedAgent.agentId, {
         mode: collectMode,
         charBudget: budgets.l1CharBudget,
+        ...(historyScope === "recent" ? { maxTurns: RECENT_TURN_LIMIT } : {}),
+        currentSegmentOnly: historyScope === "segment",
         ...(collectMode === "incremental" && targetAnchor
           ? {
               syncedEpoch: targetAnchor.syncedEpoch,
@@ -1801,7 +1806,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         message:
           input.mode === "sync"
             ? "当前没有新的可读对话轮次可供同步。"
-            : "当前会话暂无可读对话内容可供提炼。",
+            : "所选范围内暂无可读对话，请切换范围或稍后重试。",
       };
     }
 
@@ -2011,6 +2016,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       isLoopbackOrPrivateHost: snapshot.isLoopbackOrPrivateHost,
       model: snapshot.model,
       contextLevel: snapshot.contextLevel,
+      ...(historyScope ? { historyScope } : {}),
       ...(snapshot.l2Modules ? { l2Modules: [...snapshot.l2Modules] } : {}),
       includedPersistedTodoIds: [...snapshot.includedPersistedTodoIds],
       systemPrompt: snapshot.systemPrompt,

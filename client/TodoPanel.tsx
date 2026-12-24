@@ -2,6 +2,7 @@ import {
   useAgent,
   useAgents,
   useRpc,
+  useSettings,
   useWorkspace,
   useWorkspaceLayout,
   type AgentRef,
@@ -12,6 +13,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import {
+  aiApplyDiffRpc,
+  aiPreviewContextRpc,
+  aiSyncDiffRpc,
   markdownExportRpc,
   projectResolveRpc,
   todosCreateRpc,
@@ -23,6 +27,7 @@ import {
   type ProjectResolveOutput,
 } from "../shared/contracts";
 import type { ProjectTodo, TodoAnchor, TodoStatus } from "../shared/schema";
+import { pluginSettingsDefinition } from "../shared/settings";
 import { AiSyncDrawer } from "./AiSyncDrawer";
 import { TodoCardEditor } from "./TodoCardEditor";
 import {
@@ -156,6 +161,12 @@ export function TodoPanel({
   });
 
   const watch = useTodosWatch();
+  const settings = useSettings(pluginSettingsDefinition);
+  const previewContext = useRpc(aiPreviewContextRpc);
+  const syncDiff = useRpc(aiSyncDiffRpc);
+  const applyDiff = useRpc(aiApplyDiffRpc);
+  const syncInFlight = useRef(false);
+  const [syncing, setSyncing] = useState(false);
   const resolveProject = useRpc(projectResolveRpc);
   const createTodo = useRpc(todosCreateRpc);
   const deleteTodo = useRpc(todosDeleteRpc);
@@ -181,6 +192,7 @@ export function TodoPanel({
     todoId?: string;
   } | null>(null);
   const [expandedAnchorIds, setExpandedAnchorIds] = useState<ReadonlySet<string>>(new Set());
+  const [expandedNoteId, setExpandedNoteId] = useState<string | null>(null);
 
   const [capture, setCapture] = useState<CaptureModalState>(CLOSED_CAPTURE_STATE);
   const [captureBusy, setCaptureBusy] = useState(false);
@@ -358,11 +370,10 @@ export function TodoPanel({
     return {
       root: {
         flex: 1,
+        minHeight: 0,
         backgroundColor: theme.colors.surface0,
       },
       header: {
-        paddingHorizontal: pad,
-        paddingTop: pad,
         paddingBottom: 8,
         gap: 8,
         borderBottomWidth: 1,
@@ -651,6 +662,60 @@ export function TodoPanel({
     }
   }
 
+  async function handleAiSync(todo: ProjectTodo, agentId: string, agentTitle?: string | null) {
+    if (readOnly || syncInFlight.current) return;
+    const openReview = () => setAiDrawer({ mode: "sync", agentId, agentTitle, todoId: todo.id });
+    if (settings.status !== "ready" || !settings.values.oneClickSync || settings.saveError || settings.saving) {
+      openReview();
+      return;
+    }
+
+    // Start only on the user's click. Settings updates and rerenders must never send a request.
+    syncInFlight.current = true;
+    setSyncing(true);
+    setBannerError(null);
+    setBannerSuccess(null);
+    try {
+      const preview = await previewContext({
+        mode: "sync", todoId: todo.id, projectKey: todo.projectKey, workspaceId, agentId,
+      });
+      if (!preview.ok) throw new Error(preview.message);
+      if (preview.settingsRevision !== settings.revision || preview.baseRevision !== todo.revision) {
+        throw new Error("设置或任务已更新，请刷新后再同步。");
+      }
+      if (preview.oversizedFirstTurn) {
+        openReview();
+        return;
+      }
+      const draft = await syncDiff({ previewId: preview.previewId });
+      if (!draft.ok) throw new Error(draft.message);
+      const result = await applyDiff({
+        draftId: draft.draftId,
+        todoId: todo.id,
+        baseRevision: draft.baseRevision,
+        agentId,
+        expectedSyncedEpoch: draft.expectedSyncedEpoch,
+        expectedSyncedSeq: draft.expectedSyncedSeq,
+        acceptTitle: true,
+        acceptStatus: true,
+        acceptProgressNote: true,
+        acceptCompleteStepIds: draft.diff.completeStepIds,
+        acceptNewSteps: draft.diff.newSteps,
+        skipOversizedTurn: false,
+        deferCursorAdvance: false,
+      });
+      if (!result.ok) throw new Error(result.message);
+      if (result.todo.status === "done") setDoneExpanded(true);
+      setBannerSuccess(`已同步「${result.todo.title}」${result.hasUnsyncedActivity ? "，仍有新对话待同步" : ""}。`);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      syncInFlight.current = false;
+      setSyncing(false);
+      setEditingTodoId(null);
+    }
+  }
+
   async function handleQuickToggleStep(todo: ProjectTodo, stepId: string) {
     if (readOnly) return;
     const now = new Date().toISOString();
@@ -839,6 +904,14 @@ export function TodoPanel({
     </Modal>
   );
 
+  if (syncing) {
+    return (
+      <View style={[styles.root, { padding: styles.pad }]}>
+        <Text style={styles.metaText}>正在同步对话进度和计划步骤…</Text>
+      </View>
+    );
+  }
+
   if (aiDrawer) {
     const syncTodo = aiDrawer.todoId
       ? allTodos.find((item) => item.id === aiDrawer.todoId) ?? null
@@ -895,14 +968,7 @@ export function TodoPanel({
           navigation={navigation}
           onClose={() => setEditingTodoId(null)}
           onExportResult={handleExportResults}
-          onOpenAiSync={(agentId, agentTitle) => {
-            setAiDrawer({
-              mode: "sync",
-              agentId,
-              agentTitle: agentTitle ?? null,
-              todoId: editingTodo.id,
-            });
-          }}
+          onOpenAiSync={(agentId, agentTitle) => void handleAiSync(editingTodo, agentId, agentTitle)}
         />
         {takeoverModal}
       </>
@@ -911,6 +977,7 @@ export function TodoPanel({
 
   const renderCard = ({ item: todo }: { item: ProjectTodo }) => {
     const doneSteps = todo.nextSteps.filter((step) => step.done).length;
+    const noteExpanded = expandedNoteId === todo.id;
     const isExpanded = expandedAnchorIds.has(todo.id);
     const hasNeedsResync = todo.anchors.some((anchor) => anchor.needsResync);
     const hasUnsyncedActivity = todo.anchors.some((anchor) => anchor.hasUnsyncedActivity);
@@ -1027,12 +1094,24 @@ export function TodoPanel({
         </View>
 
         {todo.progressNote.trim().length > 0 ? (
-          <Text
-            numberOfLines={3}
-            style={{ color: theme.colors.foreground, fontSize: styles.fontSm, lineHeight: styles.fontSm + 5 }}
-          >
-            {todo.progressNote.trim()}
-          </Text>
+          <View style={{ gap: 4 }}>
+            <Text
+              numberOfLines={noteExpanded ? undefined : 3}
+              style={{ color: theme.colors.foreground, fontSize: styles.fontSm, lineHeight: styles.fontSm + 5 }}
+            >
+              {todo.progressNote.trim()}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: noteExpanded }}
+              onPress={() => setExpandedNoteId(noteExpanded ? null : todo.id)}
+              style={{ alignSelf: "flex-start", paddingVertical: 4 }}
+            >
+              <Text style={{ color: theme.colors.accent, fontSize: styles.fontSm }}>
+                {noteExpanded ? "收起进度" : "展开全文"}
+              </Text>
+            </Pressable>
+          </View>
         ) : null}
 
         {todo.nextSteps.length > 0 ? (
@@ -1040,14 +1119,14 @@ export function TodoPanel({
             <Text style={styles.metaText}>
               计划进度：{doneSteps}/{todo.nextSteps.length}
             </Text>
-            {todo.nextSteps.slice(0, 4).map((step) => (
+            {todo.nextSteps.map((step) => (
               <Pressable
                 key={step.id}
                 accessibilityRole="checkbox"
                 accessibilityState={{ checked: step.done }}
                 disabled={readOnly}
                 onPress={() => void handleQuickToggleStep(todo, step.id)}
-                style={styles.row}
+                style={[styles.row, { alignItems: "flex-start", paddingVertical: 4 }]}
               >
                 <Icon
                   name={step.done ? "CheckSquare" : "Square"}
@@ -1055,9 +1134,10 @@ export function TodoPanel({
                   color={step.done ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
                 />
                 <Text
-                  numberOfLines={1}
                   style={{
                     flex: 1,
+                    minWidth: 0,
+                    lineHeight: styles.fontSm + 5,
                     fontSize: styles.fontSm,
                     color: step.done ? theme.colors.foregroundMuted : theme.colors.foreground,
                     textDecorationLine: step.done ? "line-through" : "none",
@@ -1067,9 +1147,6 @@ export function TodoPanel({
                 </Text>
               </Pressable>
             ))}
-            {todo.nextSteps.length > 4 ? (
-              <Text style={styles.metaText}>还有 {todo.nextSteps.length - 4} 项，点击编辑查看全部</Text>
-            ) : null}
           </View>
         ) : null}
 
@@ -1168,14 +1245,7 @@ export function TodoPanel({
                     <Pressable
                       accessibilityRole="button"
                       disabled={readOnly || !todo.projectKey}
-                      onPress={() =>
-                        setAiDrawer({
-                          mode: "sync",
-                          agentId: anchor.agentId,
-                          agentTitle: anchor.chatTitle ?? null,
-                          todoId: todo.id,
-                        })
-                      }
+                      onPress={() => void handleAiSync(todo, anchor.agentId, anchor.chatTitle)}
                       style={[
                         styles.secondaryBtn,
                         {
@@ -1228,8 +1298,7 @@ export function TodoPanel({
     );
   };
 
-  return (
-    <View style={styles.root}>
+  const listControls = (
       <View style={styles.header}>
         <View style={styles.row}>
           <Text numberOfLines={1} style={styles.title}>
@@ -1380,15 +1449,20 @@ export function TodoPanel({
           {projectInfo?.isBareRepo ? " · Bare 仓（请在设置切换 workspace_cwd）" : ""}
         </Text>
       </View>
+  );
 
+  return (
+    <View style={styles.root}>
       <FlatList
         data={visibleTodos}
         keyExtractor={(item) => item.id}
         renderItem={renderCard}
-        style={{ flex: 1 }}
+        style={{ flex: 1, minHeight: 0 }}
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ padding: styles.pad, gap: 10, paddingBottom: 28 }}
         ListHeaderComponent={
           <View style={{ gap: 8 }}>
+            {listControls}
             {watch.status === "error" && watch.error ? (
               <View style={styles.bannerError}>
                 <Text style={styles.errorText}>订阅异常：{watch.error}</Text>

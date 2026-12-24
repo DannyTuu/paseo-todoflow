@@ -10,6 +10,7 @@ import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  RECENT_TURN_LIMIT,
   aiApplyDiffRpc,
   aiDraftNewRpc,
   aiPreviewContextRpc,
@@ -18,6 +19,7 @@ import {
   type AiDraftNewOutput,
   type AiPreviewContextOutput,
   type AiSyncDiffOutput,
+  type HistoryScope,
 } from "../shared/contracts";
 import type { ContextLevel, PlanStep, ProjectTodo, TodoStatus } from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
@@ -113,6 +115,7 @@ export function AiSyncDrawer({
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
   // null lets the server choose the safe default: L1 for cloud hosts, L2 for loopback/private hosts.
   const [explicitContextLevel, setExplicitContextLevel] = useState<ContextLevel | null>(null);
+  const [historyScope, setHistoryScope] = useState<HistoryScope>("recent");
 
   const [preview, setPreview] = useState<ReadyPreview | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -128,7 +131,7 @@ export function AiSyncDrawer({
   const [draftTitle, setDraftTitle] = useState("");
   const [draftStatus, setDraftStatus] = useState<TodoStatus>("in_progress");
   const [draftNote, setDraftNote] = useState("");
-  const [draftSteps, setDraftSteps] = useState<{ text: string; checked: boolean }[]>([]);
+  const [draftSteps, setDraftSteps] = useState<{ text: string; done: boolean; keep: boolean }[]>([]);
 
   const [syncResult, setSyncResult] = useState<ReadySyncDiff | null>(null);
   const [acceptTitle, setAcceptTitle] = useState(false);
@@ -151,6 +154,7 @@ export function AiSyncDrawer({
     return {
       root: {
         flex: 1,
+        minHeight: 0,
         backgroundColor: theme.colors.surface0,
       },
       content: {
@@ -349,6 +353,7 @@ export function AiSyncDrawer({
           ...(mode === "sync" && todo ? { todoId: todo.id } : {}),
           ...(profileIdOverride ? { profileId: profileIdOverride } : {}),
           ...(contextLevelOverride ? { contextLevel: contextLevelOverride } : {}),
+          ...(mode === "new" ? { historyScope } : {}),
         });
         if (reqSeq !== previewReqSeqRef.current) return;
         if (!res.ok) {
@@ -365,7 +370,7 @@ export function AiSyncDrawer({
         }
       }
     },
-    [readOnly, mode, todo, previewContext, projectKey, workspaceId],
+    [readOnly, mode, todo, previewContext, projectKey, workspaceId, historyScope],
   );
 
   // Automatically fetch immutable preview (zero LLM call) whenever agent/profile/level changes in step 1.
@@ -412,6 +417,7 @@ export function AiSyncDrawer({
   const previewMatchesSelection = Boolean(
     preview &&
       preview.anchorAgentId === selectedAgentId &&
+      (mode !== "new" || preview.historyScope === historyScope) &&
       (selectedProfileId === "" || preview.profileId === selectedProfileId) &&
       (explicitContextLevel === null || preview.contextLevel === explicitContextLevel),
   );
@@ -434,7 +440,9 @@ export function AiSyncDrawer({
         setDraftTitle(res.draft.title);
         setDraftStatus(res.draft.status);
         setDraftNote(res.draft.progressNote);
-        setDraftSteps(res.draft.nextSteps.map((text) => ({ text, checked: true })));
+        setDraftSteps(res.draft.nextSteps.map((step) =>
+          typeof step === "string" ? { text: step, done: false, keep: true } : { ...step, keep: true },
+        ));
         setPreview(null);
       } else {
         const res = await syncDiff({ previewId: preview.previewId });
@@ -444,11 +452,10 @@ export function AiSyncDrawer({
           return;
         }
         setSyncResult(res);
-        // P1 #19 / §5.4: Require explicit user opt-in for every change to existing task fields and steps.
         setAcceptTitle(false);
         setAcceptStatus(false);
         setAcceptProgressNote(false);
-        setAcceptCompleteIds(new Set());
+        setAcceptCompleteIds(new Set(res.diff.completeStepIds));
         setAcceptNewStepIndexes(new Set());
         setPreview(null);
       }
@@ -468,11 +475,11 @@ export function AiSyncDrawer({
     }
     const now = new Date().toISOString();
     const nextSteps: PlanStep[] = draftSteps
-      .filter((step) => step.checked && step.text.trim().length > 0)
+      .filter((step) => step.keep && step.text.trim().length > 0)
       .map((step) => ({
         id: makeStepId(),
         text: step.text.trim(),
-        done: false,
+        done: step.done,
         source: "ai",
         updatedAt: now,
       }));
@@ -590,7 +597,7 @@ export function AiSyncDrawer({
         </Text>
       </View>
 
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.content}>
+      <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={styles.content}>
         {settings.saveError ? (
           <View style={styles.warnBox}>
             <Text style={styles.warnText}>
@@ -679,6 +686,36 @@ export function AiSyncDrawer({
                     );
                   })}
                 </View>
+              </View>
+            ) : null}
+
+            {mode === "new" && selectedAgentId ? (
+              <View style={styles.card}>
+                <Text style={styles.label}>对话范围</Text>
+                <View style={styles.wrapRow}>
+                  {([
+                    { value: "recent", label: `最近 ${RECENT_TURN_LIMIT} 轮` },
+                    { value: "segment", label: "当前模型分段" },
+                    { value: "all", label: "全部有效历史" },
+                  ] as const).map((opt) => (
+                    <Pressable
+                      key={opt.value}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: opt.value === historyScope }}
+                      disabled={sending || readOnly}
+                      onPress={() => setHistoryScope(opt.value)}
+                      style={[styles.chip, opt.value === historyScope ? styles.chipActive : null]}
+                    >
+                      <Text style={opt.value === historyScope ? styles.chipTextActive : styles.chipText}>
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+                <Text style={styles.metaText}>
+                  {historyScope === "segment" ? "仅采集最近一次切换提供商之后的对话。" : ""}
+                  超出输入或分页上限时优先保留最近的对话。
+                </Text>
               </View>
             ) : null}
 
@@ -798,7 +835,7 @@ export function AiSyncDrawer({
 
                 {preview.truncatedOlderHistory ? (
                   <View style={styles.warnBox}>
-                    <Text style={styles.warnText}>更早的历史对话已按预算截断，仅包含最近可容纳的轮次。</Text>
+                    <Text style={styles.warnText}>受采集范围或输入预算限制，未包含更早的对话。</Text>
                   </View>
                 ) : null}
 
@@ -971,7 +1008,7 @@ export function AiSyncDrawer({
               placeholderTextColor={theme.colors.foregroundMuted}
             />
 
-            <Text style={styles.label}>建议后续步骤（勾选要保留的条目）</Text>
+            <Text style={styles.label}>计划步骤（勾选表示已完成，未完成的步骤也会保留）</Text>
             {draftSteps.length === 0 ? (
               <Text style={styles.metaText}>无建议步骤</Text>
             ) : (
@@ -979,30 +1016,42 @@ export function AiSyncDrawer({
                 <View key={idx} style={styles.row}>
                   <Pressable
                     accessibilityRole="checkbox"
-                    accessibilityState={{ checked: step.checked }}
+                    accessibilityState={{ checked: step.done }}
+                    disabled={!step.keep}
                     onPress={() =>
                       setDraftSteps((prev) =>
                         prev.map((item, i) =>
-                          i === idx ? { ...item, checked: !item.checked } : item,
+                          i === idx ? { ...item, done: !item.done } : item,
                         ),
                       )
                     }
                   >
                     <Icon
-                      name={step.checked ? "CheckSquare" : "Square"}
+                      name={step.done ? "CheckSquare" : "Square"}
                       size={16}
-                      color={step.checked ? theme.colors.accent : theme.colors.foregroundMuted}
+                      color={step.done ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
                     />
                   </Pressable>
                   <TextInput
                     value={step.text}
+                    multiline
+                    editable={step.keep}
                     onChangeText={(text) =>
                       setDraftSteps((prev) =>
                         prev.map((item, i) => (i === idx ? { ...item, text } : item)),
                       )
                     }
-                    style={[styles.input, { flex: 1, fontSize: styles.fontSm, paddingVertical: 6 }]}
+                    style={[styles.input, { flex: 1, minWidth: 0, fontSize: styles.fontSm, paddingVertical: 6, opacity: step.keep ? 1 : 0.5 }]}
                   />
+                  <Pressable
+                    accessibilityRole="button"
+                    style={styles.secondaryBtn}
+                    onPress={() => setDraftSteps((prev) =>
+                      prev.map((item, i) => i === idx ? { ...item, keep: !item.keep } : item),
+                    )}
+                  >
+                    <Text style={styles.secondaryBtnText}>{step.keep ? "移除" : "恢复"}</Text>
+                  </Pressable>
                 </View>
               ))
             )}
@@ -1063,7 +1112,7 @@ export function AiSyncDrawer({
           <View style={styles.card}>
             <Text style={[styles.bodyText, { fontWeight: "600" }]}>审核 AI 增量 Diff 建议</Text>
             <Text style={styles.metaText}>
-              出于防提示词注入安全考虑，所有变更默认未勾选，请逐项核对并勾选要应用的修改。
+              AI 判断已完成的步骤已预选，可取消。其他变更请按需勾选后应用。
             </Text>
             <Text style={styles.metaText}>
               来源：{syncResult.targetHost} · {syncResult.model} · 基准 rev {syncResult.baseRevision}

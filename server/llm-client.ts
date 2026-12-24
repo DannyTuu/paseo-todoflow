@@ -477,7 +477,7 @@ export async function callLlmRaw(
         return {
           kind: "error" as const,
           code: "timeout" as const,
-          message: `模型请求超时（超过 ${options.profile.timeoutMs} ms）。`,
+          message: `模型请求超时（${options.profile.timeoutMs} ms）。请在模型方案中调大 timeoutMs，或缩短输入后重试。`,
         };
       }
       if (isRedirectFetchError(error)) {
@@ -659,6 +659,8 @@ export async function testLlmProfile(options: {
   apiKey?: string;
   fetchImpl?: typeof fetch;
 }): Promise<TestLlmProfileResult> {
+  // Reasoning models may spend the first tokens on internal reasoning before returning OK.
+  const probeTokens = Math.min(options.profile.maxOutputTokens, 512);
   const raw = await callLlmRaw({
     profile: options.profile,
     apiKey: options.apiKey,
@@ -666,7 +668,7 @@ export async function testLlmProfile(options: {
     userPrompt: "ping",
     includeResponseFormat: false,
     forceFormatJson: false,
-    maxTokensOverride: Math.max(16, Math.min(options.profile.maxOutputTokens, 64)),
+    maxTokensOverride: probeTokens,
     fetchImpl: options.fetchImpl,
   });
   if (!raw.ok) {
@@ -675,7 +677,9 @@ export async function testLlmProfile(options: {
       code: raw.code,
       latencyMs: raw.latencyMs,
       targetHost: raw.targetHost,
-      message: raw.message,
+      message: raw.code === "output_truncated"
+        ? `已收到模型响应，但连接测试达到 ${probeTokens} token 上限，回复被截断。`
+        : raw.message,
     };
   }
   return {

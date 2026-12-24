@@ -18,6 +18,7 @@ export interface TimelineHeadSnapshot {
   windowMaxSeq?: number;
   windowNextSeq?: number;
   retirements: TimelineRetirement[];
+  // A provider_switch starts a new provider session without retiring earlier timeline entries.
   activeSegmentStartSeq?: number;
   hasOlder: boolean;
   gap: boolean;
@@ -57,6 +58,7 @@ export interface CollectIncrementalTurnsOptions {
   mode: "initial" | "incremental";
   charBudget: number;
   maxTurns?: number;
+  currentSegmentOnly?: boolean;
   pageSize?: number;
   maxPages?: number;
   syncedEpoch?: string;
@@ -277,17 +279,6 @@ export function evaluateAnchorTimelineState(
     }
   }
 
-  if (
-    snapshot.activeSegmentStartSeq !== undefined &&
-    anchor.syncedSeq < snapshot.activeSegmentStartSeq
-  ) {
-    return {
-      hasUnsyncedActivity: false,
-      needsResync: true,
-      reason: "active_segment_trimmed",
-    };
-  }
-
   if (snapshot.tailSeq !== undefined && snapshot.tailSeq < anchor.syncedSeq) {
     return {
       hasUnsyncedActivity: false,
@@ -363,16 +354,6 @@ export function validateCapturedRange(
     return {
       valid: false,
       reason: "Timeline cursor was reset or invalidated; please re-capture.",
-    };
-  }
-
-  if (
-    snapshot.activeSegmentStartSeq !== undefined &&
-    range.fromSeq < snapshot.activeSegmentStartSeq
-  ) {
-    return {
-      valid: false,
-      reason: `Captured range starts at seq ${range.fromSeq}, before activeSegmentStartSeq ${snapshot.activeSegmentStartSeq}.`,
     };
   }
 
@@ -568,9 +549,6 @@ function validatePageAgainstBaseline(
         return "history_rewound";
       }
     }
-    if (snap.activeSegmentStartSeq !== undefined && syncedSeq < snap.activeSegmentStartSeq) {
-      return "active_segment_trimmed";
-    }
   }
   return null;
 }
@@ -601,12 +579,15 @@ export async function collectIncrementalTurns(
       };
     }
 
+    // Sequence zero denotes the original provider. A positive boundary is the switch event itself.
+    const switchSeq = options.currentSegmentOnly ? firstPage.activeSegmentStartSeq ?? 0 : 0;
     collectedEntries.push(...firstPage.entries);
     let hasOlder = firstPage.hasOlder;
     let cursor = firstPage.startCursor;
     let pagesFetched = 1;
 
     while (hasOlder && cursor !== null && pagesFetched < maxPages) {
+      if (switchSeq > 0 && cursor.seq <= switchSeq + 1) break;
       const currentTurns = groupEntriesIntoTurns(collectedEntries);
       const currentChars = currentTurns.reduce((sum, t, idx) => sum + t.charCount + (idx > 0 ? 2 : 0), 0);
       if (options.maxTurns !== undefined && currentTurns.length >= options.maxTurns) {
@@ -648,7 +629,11 @@ export async function collectIncrementalTurns(
       }
     }
 
-    const allTurns = groupEntriesIntoTurns(collectedEntries);
+    const allTurns = groupEntriesIntoTurns(
+      switchSeq > 0
+        ? collectedEntries.filter((entry) => getEntrySeqBounds(entry).seqStart > switchSeq)
+        : collectedEntries,
+    );
     if (allTurns.length === 0) {
       return {
         status: "ok",
@@ -664,7 +649,7 @@ export async function collectIncrementalTurns(
       };
     }
 
-    let truncatedOlderHistory = hasOlder;
+    let truncatedOlderHistory = hasOlder || switchSeq > 0;
     let candidateTurns = allTurns;
     if (options.maxTurns !== undefined && options.maxTurns > 0 && candidateTurns.length > options.maxTurns) {
       candidateTurns = candidateTurns.slice(candidateTurns.length - options.maxTurns);
@@ -702,7 +687,7 @@ export async function collectIncrementalTurns(
         totalChars: truncatedTurn.charCount,
         remainingTurnCount: 0,
         hasMorePages: false,
-        truncatedOlderHistory: candidateTurns.length > 1 || hasOlder,
+        truncatedOlderHistory: candidateTurns.length > 1 || truncatedOlderHistory,
         oversizedFirstTurn: true,
         oversizedTurnEndSeq: truncatedTurn.seqEnd,
         fullyConsumed: false,

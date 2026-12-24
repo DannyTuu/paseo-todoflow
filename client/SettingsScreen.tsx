@@ -18,7 +18,15 @@ import {
   secretsSetKeyRpc,
   type SecretMaskStatus,
 } from "../shared/contracts";
-import type { LlmProfile, LlmProtocol, MarkdownTarget, PluginSettings, ProjectConfig } from "../shared/schema";
+import {
+  MAX_INPUT_CHARS,
+  MAX_OUTPUT_TOKENS,
+  type LlmProfile,
+  type LlmProtocol,
+  type MarkdownTarget,
+  type PluginSettings,
+  type ProjectConfig,
+} from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
 import { useTodosWatch } from "./watch-store";
 
@@ -402,16 +410,16 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     const maxOutputTokens = Number(editingProfile.maxOutputTokens);
     const timeoutMs = Number(editingProfile.timeoutMs);
     const maxInputChars = Number(editingProfile.maxInputChars);
-    if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 128 || maxOutputTokens > 8192) {
-      setUnsavedConflict("maxOutputTokens 必须是 128~8192 的整数。");
+    if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 128 || maxOutputTokens > MAX_OUTPUT_TOKENS) {
+      setUnsavedConflict(`maxOutputTokens 必须是 128~${MAX_OUTPUT_TOKENS} 的整数。`);
       return;
     }
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 120000) {
       setUnsavedConflict("timeoutMs 必须是 1000~120000 的整数。");
       return;
     }
-    if (!Number.isInteger(maxInputChars) || maxInputChars < 2000 || maxInputChars > 100000) {
-      setUnsavedConflict("maxInputChars 必须是 2000~100000 的整数。");
+    if (!Number.isInteger(maxInputChars) || maxInputChars < 2000 || maxInputChars > MAX_INPUT_CHARS) {
+      setUnsavedConflict(`maxInputChars 必须是 2000~${MAX_INPUT_CHARS} 的整数。`);
       return;
     }
 
@@ -702,6 +710,21 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <SettingsSection title="模型配置方案 (LLM Profiles)">
         <SettingsCard>
+          {settings.status === "ready" ? (
+            <SettingsSwitch
+              label="一键 AI 同步"
+              hint="点击 AI 同步后，直接向项目或默认模型发送上下文，并应用进度、步骤、标题和状态更新。关闭后先预览再逐项确认。AI 新建始终保留审核。"
+              value={settings.values.oneClickSync}
+              disabled={settings.saving}
+              onValueChange={(oneClickSync) => {
+                if (settings.status !== "ready") return;
+                void saveWithConflictHandling(
+                  { ...settings.values, oneClickSync },
+                  oneClickSync ? "已开启一键 AI 同步。" : "AI 同步已恢复手动确认。",
+                );
+              }}
+            />
+          ) : null}
           <SettingsRow
             label="密钥库机制"
             hint={
@@ -944,7 +967,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             <SettingsInput
               key={`maxOut-${editingProfile.id}-${profileFormRevision}`}
               label="maxOutputTokens"
-              hint="128~8192（Anthropic 必填）"
+              hint={`128~${MAX_OUTPUT_TOKENS} token，请按模型实际支持的输出上限填写`}
               initialValue={editingProfile.maxOutputTokens}
               onChangeText={(text) =>
                 setEditingProfile((prev) => (prev ? { ...prev, maxOutputTokens: text } : prev))
@@ -962,7 +985,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             <SettingsInput
               key={`maxIn-${editingProfile.id}-${profileFormRevision}`}
               label="maxInputChars"
-              hint="2000~100000 字符"
+              hint={`2000~${MAX_INPUT_CHARS} 字符，包含提示词和上下文`}
               initialValue={editingProfile.maxInputChars}
               onChangeText={(text) =>
                 setEditingProfile((prev) => (prev ? { ...prev, maxInputChars: text } : prev))

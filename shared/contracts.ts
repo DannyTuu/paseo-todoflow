@@ -220,6 +220,10 @@ export const secretMaskStatusSchema = z.object({
   error: z.string().optional(),
 });
 
+export const RECENT_TURN_LIMIT = 10;
+const historyScopeSchema = z.enum(["recent", "segment", "all"]);
+export type HistoryScope = z.infer<typeof historyScopeSchema>;
+
 export const aiPreviewContextOutputSchema = z.discriminatedUnion("ok", [
   z.object({
     ok: z.literal(true),
@@ -242,6 +246,7 @@ export const aiPreviewContextOutputSchema = z.discriminatedUnion("ok", [
     isLoopbackOrPrivateHost: z.boolean(),
     model: z.string(),
     contextLevel: contextLevelSchema,
+    historyScope: historyScopeSchema.optional(),
     l2Modules: z.array(z.string()).optional(),
     includedPersistedTodoIds: z.array(z.string()),
     systemPrompt: z.string(),
@@ -537,6 +542,7 @@ export const aiPreviewContextRpc = defineRpc({
     todoId: z.string().optional(),
     profileId: z.string().optional(),
     contextLevel: contextLevelSchema.optional(),
+    historyScope: historyScopeSchema.optional(),
   }),
   output: aiPreviewContextOutputSchema,
 });

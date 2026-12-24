@@ -148,6 +148,7 @@ export function TodoCardEditor({
     return {
       root: {
         flex: 1,
+        minHeight: 0,
         backgroundColor: theme.colors.surface0,
       },
       content: {
@@ -542,7 +543,7 @@ export function TodoCardEditor({
   }
 
   return (
-    <ScrollView style={styles.root} contentContainerStyle={styles.content}>
+    <ScrollView style={styles.root} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
       <View style={styles.header}>
         <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onClose}>
           <View style={styles.row}>
@@ -664,7 +665,7 @@ export function TodoCardEditor({
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.label}>后续计划 Checklist（{nextSteps.length}）</Text>
+        <Text style={styles.label}>计划进度（{nextSteps.filter((step) => step.done).length}/{nextSteps.length}）</Text>
         {nextSteps.map((step, index) => (
           <View key={step.id} style={styles.stepItem}>
             <View style={styles.row}>
@@ -688,6 +689,8 @@ export function TodoCardEditor({
                 multiline
                 style={{
                   flex: 1,
+                  minWidth: 0,
+                  lineHeight: styles.fontSm + 5,
                   color: step.done ? theme.colors.foregroundMuted : theme.colors.foreground,
                   fontSize: styles.fontSm,
                   paddingVertical: 2,
@@ -861,7 +864,7 @@ export function TodoCardEditor({
                     {onOpenAiSync && !anchor.needsResync ? (
                       <Pressable
                         accessibilityRole="button"
-                        disabled={readOnly}
+                        disabled={readOnly || busy}
                         style={[
                           styles.secondaryBtn,
                           {
@@ -870,7 +873,16 @@ export function TodoCardEditor({
                             opacity: readOnly ? 0.5 : 1,
                           },
                         ]}
-                        onPress={() => onOpenAiSync(anchor.agentId, anchor.chatTitle ?? null)}
+                        onPress={() => {
+                          if (remoteChanged || title.trim() !== todo.title || status !== todo.status ||
+                            lifecycle !== todo.lifecycle || tagsText !== todo.tags.join(", ") ||
+                            progressNote !== todo.progressNote || newStepText.trim() ||
+                            JSON.stringify(nextSteps) !== JSON.stringify(todo.nextSteps)) {
+                            setErrorMsg("请先保存编辑内容或刷新为最新版本，再同步进度。");
+                            return;
+                          }
+                          onOpenAiSync(anchor.agentId, anchor.chatTitle ?? null);
+                        }}
                       >
                         <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
                           AI 同步进度

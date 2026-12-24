@@ -61,6 +61,9 @@ export const todoStoreFileSchema = z.object({
   projectExports: z.record(z.string(), projectExportStateSchema).default({}),
 });
 
+export const MAX_INPUT_CHARS = 1_000_000;
+export const MAX_OUTPUT_TOKENS = 1_000_000;
+
 export const llmProfileSchema = z.object({
   id: z.string(),
   name: z.string().min(1).max(80),
@@ -69,9 +72,9 @@ export const llmProfileSchema = z.object({
   apiKeyRef: z.string().default(""),
   model: z.string().min(1).max(120),
   temperature: z.number().min(0).max(2).optional(),
-  maxOutputTokens: z.number().int().min(128).max(8192).default(1500),
+  maxOutputTokens: z.number().int().min(128).max(MAX_OUTPUT_TOKENS).default(1500),
   timeoutMs: z.number().int().min(1000).max(120000).default(20000),
-  maxInputChars: z.number().int().min(2000).max(100000).default(16000),
+  maxInputChars: z.number().int().min(2000).max(MAX_INPUT_CHARS).default(16000),
 });
 
 export const projectConfigSchema = z.object({
@@ -87,7 +90,10 @@ export const aiNewModelOutputSchema = z
     title: z.string().min(1).max(200),
     status: todoStatusSchema,
     progressNote: z.string().min(1).max(8000),
-    nextSteps: z.array(z.string().min(1).max(300)).max(15),
+    nextSteps: z.array(z.union([
+      z.object({ text: z.string().trim().min(1).max(300), done: z.boolean() }).strict(),
+      z.string().min(1).max(300),
+    ])).max(15),
   })
   .strict();
 
@@ -102,6 +108,7 @@ export const aiSyncModelOutputSchema = z
   .strict();
 
 export const pluginSettingsSchema = z.object({
+  oneClickSync: z.boolean().default(true),
   llmProfiles: z.array(llmProfileSchema).default([]),
   defaultProfileId: z.string().optional(),
   projectConfigs: z.record(z.string(), projectConfigSchema).default({}),
