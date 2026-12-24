@@ -1,8 +1,10 @@
 import {
+  defineTranslations,
   useAgent,
   useAgents,
   useRpc,
   useSettings,
+  useTranslation,
   type AgentRef,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
@@ -23,7 +25,189 @@ import {
 } from "../shared/contracts";
 import type { ContextLevel, PlanStep, ProjectTodo } from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
+import { translateServerMessage } from "./i18n";
 import { makeStepId } from "./watch-store";
+
+const aiDrawerMessages = defineTranslations({
+  resources: {
+    en: {
+      settingsInvalid: "Settings are invalid ({{error}}). Outbound AI requests are blocked.",
+      settingsLoadFailed: "Failed to load settings. Outbound AI requests are blocked.",
+      titleRequired: "Task title cannot be empty.",
+      createdFromDraft: "Created task \"{{title}}\" from AI draft",
+      cursorAdvanced: "cursor moved to seq {{seq}}",
+      cursorLatest: "latest",
+      cursorUnchanged: "cursor unchanged",
+      appliedDiff: "Applied AI sync changes (rev {{rev}}, {{cursor}})",
+      appliedDiffMore: "Applied AI sync changes (rev {{rev}}, {{cursor}}; more chat activity pending)",
+      headerNew: "Draft task with AI",
+      headerSync: "AI incremental sync",
+      back: "Back",
+      saveConflictBanner: "Unresolved settings save error: {{error}}. Previous preview was invalidated.",
+      targetTask: "Target task",
+      chatPrefix: "Chat: ",
+      selectSourceChat: "Select source chat (defaults to L1 for cloud / L2 for local; changeable before sending)",
+      noChats: "No available chats in this workspace.",
+      switchProfileLabel: "Model profile override (rebuilds immutable snapshot on change)",
+      globalDefaultProfile: "Global default",
+      historyScopeLabel: "Conversation scope",
+      scopeRecent: "Recent {{count}} turns",
+      scopeSegment: "Current model segment",
+      scopeAll: "All valid history",
+      scopeSegmentHint: "Includes only conversation after the latest provider switch. ",
+      scopeLimitHint: "When input or page limits apply, the most recent turns are kept.",
+      contextLevelLabel: "Context level (rebuilds previewId on change)",
+      levelL1: "L1 · Chat only",
+      levelL2: "L2 · Light project context",
+      contextLevelHint: "Cloud hosts default to L1; loopback/private hosts default to L2. L2 includes only read-only project summary (tree, Git status, recent commits, README snippet).",
+      buildingPreview: "Collecting conversation and building immutable preview snapshot (no model call yet)…",
+      confirmBeforeSend: "Confirm before sending",
+      localTarget: "Local / private host",
+      cloudTarget: "External / cloud host",
+      targetHost: "Target host: {{host}}",
+      fullUrl: "Full URL: {{url}}",
+      profileMeta: "Profile: {{profile}} · Protocol: {{protocol}} · Model: {{model}}",
+      contextMeta: "Context level: {{level}} · Turns: {{turns}} · Chars: {{chars}}",
+      levelL2Short: "L2 (light project context)",
+      levelL1Short: "L1 (chat only)",
+      l2NoModules: "L2 modules: no extra safe project summary available",
+      l2CloudWarn: "Notice: external/cloud host with L2 project context enabled. Expand below to verify the full outbound payload.",
+      budgetWarnTurns: "Input budget reached: sending the first {{turns}} complete turns only; {{remaining}} turns remain for the next sync.",
+      budgetWarnPages: "Input budget reached: sending the first {{turns}} complete turns only; more pages remain for the next sync.",
+      truncatedOlderWarn: "Earlier conversation was excluded due to scope or input budget limits.",
+      oversizedFirstTurnWarn: "Warning: the first turn exceeded the input budget and was truncated. Cursor advance stays disabled unless you explicitly skip the remainder of that turn.",
+      previewStaleWarn: "Settings changed or have a conflict. This snapshot is stale; select \"Refresh preview\".",
+      hideFullPrompt: "Hide full outbound payload",
+      showFullPrompt: "Show full outbound payload",
+      hideSystemPrompt: "Hide System Prompt",
+      showSystemPrompt: "Show System Prompt",
+      refreshPreview: "Refresh preview",
+      sendingModel: "Calling model…",
+      confirmSend: "Confirm & generate",
+      retryPreview: "Retry preview",
+      reviewNewDraft: "Review AI task draft",
+      sourceMeta: "Source: {{host}} · {{model}}",
+      sourceSyncMeta: "Source: {{host}} · {{model}} · base rev {{rev}}",
+      draftRemainingWarn: "{{count}} remaining turns will be processed on the next sync.",
+      labelTitle: "Title",
+      labelProgressNote: "Progress note",
+      labelSteps: "Plan steps (checked = done; unchecked steps are kept too)",
+      noSuggestedSteps: "No suggested steps",
+      remove: "Remove",
+      restore: "Restore",
+      skipOversizedDraft: "Oversized first turn was truncated: apply this partial result and skip the remainder of that turn (advance to seq {{seq}})",
+      deferCursorDraft: "Do not advance cursor (keep pending sync reminder)",
+      discardDraft: "Discard draft",
+      creating: "Creating…",
+      createTask: "Create task",
+      reviewDiffTitle: "Review AI incremental diff",
+      reviewDiffHint: "Steps the AI marked complete are preselected and can be unchecked. Select any other changes to apply.",
+      diffRemainingWarn: "{{count}} more turns remain for the next sync.",
+      acceptTitle: "Accept title change",
+      currentValue: "Current: {{value}}",
+      suggestedValue: "Suggested: {{value}}",
+      acceptProgressNote: "Accept new progress note",
+      highImpactComplete: "High-impact change: mark existing steps complete",
+      suggestRemoveSteps: "Suggested removal of obsolete steps",
+      suggestNewSteps: "Suggested new steps",
+      donePrefix: "[Done] {{text}}",
+      skipOversizedSync: "Apply this truncated turn and skip the remainder (advance cursor to seq {{seq}})",
+      oversizedUnboundedWarn: "The oversized first turn spans past the pagination limit, so its end sequence cannot be confirmed. Skipping is disabled and the cursor will stay unchanged.",
+      deferCursorSync: "Do not advance cursor (keep pending sync status for later review)",
+      discardChanges: "Discard changes",
+      applying: "Applying…",
+      applyChanges: "Apply selected changes",
+    },
+    zh: {
+      settingsInvalid: "配置处于无效状态（{{error}}），已硬阻断 AI 外发。",
+      settingsLoadFailed: "配置加载失败，已硬阻断 AI 外发。",
+      titleRequired: "任务标题不能为空。",
+      createdFromDraft: "已从 AI 草稿创建任务「{{title}}」",
+      cursorAdvanced: "游标推进至 seq {{seq}}",
+      cursorLatest: "最新",
+      cursorUnchanged: "游标未推进",
+      appliedDiff: "已应用 AI 同步更改（rev {{rev}}，{{cursor}}）",
+      appliedDiffMore: "已应用 AI 同步更改（rev {{rev}}，{{cursor}}，仍有新对话待同步）",
+      headerNew: "AI 提炼新任务",
+      headerSync: "AI 增量同步进度",
+      back: "返回",
+      saveConflictBanner: "检测到未解决的设置保存冲突/错误：{{error}}。旧预览已作废。",
+      targetTask: "目标任务",
+      chatPrefix: "会话：",
+      selectSourceChat: "选择来源对话（默认云端 L1 / 本地 L2，发送前可切换）",
+      noChats: "当前工作区暂无可用对话。",
+      switchProfileLabel: "临时切换模型方案（切换后重新生成不可变快照）",
+      globalDefaultProfile: "全局默认方案",
+      historyScopeLabel: "对话范围",
+      scopeRecent: "最近 {{count}} 轮",
+      scopeSegment: "当前模型分段",
+      scopeAll: "全部有效历史",
+      scopeSegmentHint: "仅采集最近一次切换提供商之后的对话。",
+      scopeLimitHint: "超出输入或分页上限时优先保留最近的对话。",
+      contextLevelLabel: "上下文级别（切换后重新生成 previewId）",
+      levelL1: "L1 · 仅对话",
+      levelL2: "L2 · 轻量项目感知",
+      contextLevelHint: "云端/公网模型首次默认 L1，本地回环/私网模型默认 L2。L2 仅含只读项目摘要（目录树、Git 状态、近期提交、README 片段）。",
+      buildingPreview: "正在采集对话并生成不可变预览快照（尚未调用模型）...",
+      confirmBeforeSend: "发送前确认",
+      localTarget: "本地/内网目标",
+      cloudTarget: "外部/云端目标",
+      targetHost: "目标主机：{{host}}",
+      fullUrl: "完整地址：{{url}}",
+      profileMeta: "方案：{{profile}} · 协议：{{protocol}} · 模型：{{model}}",
+      contextMeta: "上下文等级：{{level}} · 采集轮数：{{turns}} · 总字符：{{chars}}",
+      levelL2Short: "L2（轻量项目感知）",
+      levelL1Short: "L1（仅对话）",
+      l2NoModules: "L2 模块：当前无额外安全项目摘要",
+      l2CloudWarn: "提示：当前为外部/云端目标并已选择 L2 项目感知，请展开确认下方完整待发送正文。",
+      budgetWarnTurns: "超出输入预算：本次仅送审前 {{turns}} 轮完整对话，剩余 {{remaining}} 轮待下次同步。",
+      budgetWarnPages: "超出输入预算：本次仅送审前 {{turns}} 轮完整对话，仍有后续分页待下次同步。",
+      truncatedOlderWarn: "受采集范围或输入预算限制，未包含更早的对话。",
+      oversizedFirstTurnWarn: "告警：队首单轮对话超过输入预算，已截断送审。下一步默认不推进游标，除非你显式勾选跳过该轮剩余部分。",
+      previewStaleWarn: "配置已变化或存在冲突，当前快照已失效，请点击「重新预览」。",
+      hideFullPrompt: "收起完整待发送正文",
+      showFullPrompt: "展开查看完整待发送正文",
+      hideSystemPrompt: "收起 System Prompt",
+      showSystemPrompt: "查看 System Prompt",
+      refreshPreview: "重新预览",
+      sendingModel: "请求模型中...",
+      confirmSend: "确认并生成建议",
+      retryPreview: "重试生成预览",
+      reviewNewDraft: "审核 AI 新任务草稿",
+      sourceMeta: "来源：{{host}} · {{model}}",
+      sourceSyncMeta: "来源：{{host}} · {{model}} · 基准 rev {{rev}}",
+      draftRemainingWarn: "剩余 {{count}} 轮对话将在下次同步时继续消费。",
+      labelTitle: "标题",
+      labelProgressNote: "进度快照",
+      labelSteps: "计划步骤（勾选表示已完成，未完成的步骤也会保留）",
+      noSuggestedSteps: "无建议步骤",
+      remove: "移除",
+      restore: "恢复",
+      skipOversizedDraft: "首轮超长已截断：按本次截断内容处理并跳过该轮剩余部分（推进至 seq {{seq}}）",
+      deferCursorDraft: "暂不推进游标（保持该会话未同步提醒）",
+      discardDraft: "放弃草稿",
+      creating: "创建中...",
+      createTask: "创建任务",
+      reviewDiffTitle: "审核 AI 增量 Diff 建议",
+      reviewDiffHint: "AI 判断已完成的步骤已预选，可取消。其他变更请按需勾选后应用。",
+      diffRemainingWarn: "后续仍有 {{count}} 轮对话待下次同步。",
+      acceptTitle: "采纳标题修改",
+      currentValue: "当前：{{value}}",
+      suggestedValue: "建议：{{value}}",
+      acceptProgressNote: "采纳新进度快照",
+      highImpactComplete: "高影响变更：建议勾选完成的已有步骤",
+      suggestRemoveSteps: "建议移除过时步骤",
+      suggestNewSteps: "建议新增步骤",
+      donePrefix: "[已完成] {{text}}",
+      skipOversizedSync: "按本次截断内容处理并跳过该轮剩余部分（推进游标至 seq {{seq}}）",
+      oversizedUnboundedWarn: "超长首轮跨越分页上限未能确认结尾序号，本次不可跳过该轮，游标将保持不推进。",
+      deferCursorSync: "暂不推进游标（保留待同步状态以便下次继续审阅）",
+      discardChanges: "放弃更改",
+      applying: "应用中...",
+      applyChanges: "应用选中更改",
+    },
+  },
+});
 
 type ReadyPreview = Extract<AiPreviewContextOutput, { ok: true }>;
 type ReadyNewDraft = Extract<AiDraftNewOutput, { ok: true }>;
@@ -97,6 +281,7 @@ export function AiSyncDrawer({
   onClose,
   onSuccess,
 }: AiSyncDrawerProps) {
+  const { t, locale } = useTranslation(aiDrawerMessages);
   const settings = useSettings(pluginSettingsDefinition);
   const workspaceAgentRefs = useAgents({
     where: (agent) => agent.workspaceId === workspaceId && !agent.background,
@@ -388,8 +573,8 @@ export function AiSyncDrawer({
       setPreviewBusy(false);
       setErrorMsg(
         settings.status === "invalid"
-          ? `配置处于无效状态（${settings.error}），已硬阻断 AI 外发。`
-          : "配置加载失败，已硬阻断 AI 外发。",
+          ? t("settingsInvalid", { error: translateServerMessage(settings.error, locale) })
+          : t("settingsLoadFailed"),
       );
       return;
     }
@@ -402,6 +587,8 @@ export function AiSyncDrawer({
     newDraft,
     syncResult,
     loadPreview,
+    t,
+    locale,
   ]);
 
   // T11: invalidate stale preview immediately if client settings changed or hit save conflict/error.
@@ -468,7 +655,7 @@ export function AiSyncDrawer({
     if (!newDraft) return;
     const trimmedTitle = draftTitle.trim();
     if (!trimmedTitle) {
-      setErrorMsg("任务标题不能为空。");
+      setErrorMsg(t("titleRequired"));
       return;
     }
     const now = new Date().toISOString();
@@ -509,7 +696,7 @@ export function AiSyncDrawer({
         setErrorMsg(res.message);
         return;
       }
-      onSuccess(`已从 AI 草稿创建任务「${res.todo.title}」`);
+      onSuccess(t("createdFromDraft", { title: res.todo.title }));
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -546,10 +733,12 @@ export function AiSyncDrawer({
         return;
       }
       const cursorNote = res.cursorAdvanced
-        ? `游标推进至 seq ${res.syncedSeq ?? "最新"}`
-        : "游标未推进";
+        ? t("cursorAdvanced", { seq: res.syncedSeq ?? t("cursorLatest") })
+        : t("cursorUnchanged");
       onSuccess(
-        `已应用 AI 同步更改（rev ${res.todo.revision}，${cursorNote}${res.hasUnsyncedActivity ? "，仍有新对话待同步" : ""}）`,
+        res.hasUnsyncedActivity
+          ? t("appliedDiffMore", { rev: res.todo.revision, cursor: cursorNote })
+          : t("appliedDiff", { rev: res.todo.revision, cursor: cursorNote }),
       );
       onClose();
     } catch (err) {
@@ -586,7 +775,7 @@ export function AiSyncDrawer({
     });
   }
 
-  const headerText = mode === "new" ? "AI 提炼新任务" : "AI 增量同步进度";
+  const headerText = mode === "new" ? t("headerNew") : t("headerSync");
 
   return (
     <View style={styles.root}>
@@ -594,7 +783,7 @@ export function AiSyncDrawer({
         <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onClose}>
           <View style={styles.row}>
             <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
-            <Text style={styles.secondaryBtnText}>返回</Text>
+            <Text style={styles.secondaryBtnText}>{t("back")}</Text>
           </View>
         </Pressable>
         <Text numberOfLines={1} style={styles.headerTitle}>
@@ -606,14 +795,14 @@ export function AiSyncDrawer({
         {settings.saveError ? (
           <View style={styles.warnBox}>
             <Text style={styles.warnText}>
-              检测到未解决的设置保存冲突/错误：{settings.saveError}。旧预览已作废。
+              {t("saveConflictBanner", { error: translateServerMessage(settings.saveError, locale) })}
             </Text>
           </View>
         ) : null}
 
         {errorMsg ? (
           <View style={styles.errorBox}>
-            <Text style={styles.errorText}>{errorMsg}</Text>
+            <Text style={styles.errorText}>{translateServerMessage(errorMsg, locale)}</Text>
           </View>
         ) : null}
 
@@ -622,18 +811,18 @@ export function AiSyncDrawer({
           <>
             {mode === "sync" && todo ? (
               <View style={styles.card}>
-                <Text style={styles.label}>目标任务</Text>
+                <Text style={styles.label}>{t("targetTask")}</Text>
                 <Text style={[styles.bodyText, { fontWeight: "600" }]}>{todo.title}</Text>
                 <Text style={styles.metaText}>
-                  rev {todo.revision} · 会话：
+                  rev {todo.revision} · {t("chatPrefix")}
                   {selectedAgentTitle || selectedAgentId}
                 </Text>
               </View>
             ) : (
               <View style={styles.card}>
-                <Text style={styles.label}>选择来源对话（默认云端 L1 / 本地 L2，发送前可切换）</Text>
+                <Text style={styles.label}>{t("selectSourceChat")}</Text>
                 {workspaceAgentRefs.length === 0 ? (
-                  <Text style={styles.metaText}>当前工作区暂无可用对话。</Text>
+                  <Text style={styles.metaText}>{t("noChats")}</Text>
                 ) : (
                   <View style={styles.wrapRow}>
                     {workspaceAgentRefs.map((agentRef) => (
@@ -656,7 +845,7 @@ export function AiSyncDrawer({
 
             {profiles.length > 0 ? (
               <View style={styles.card}>
-                <Text style={styles.label}>临时切换模型方案（切换后重新生成不可变快照）</Text>
+                <Text style={styles.label}>{t("switchProfileLabel")}</Text>
                 <View style={styles.wrapRow}>
                   <Pressable
                     accessibilityRole="button"
@@ -669,7 +858,7 @@ export function AiSyncDrawer({
                     <Text
                       style={selectedProfileId === "" ? styles.chipTextActive : styles.chipText}
                     >
-                      全局默认方案
+                      {t("globalDefaultProfile")}
                     </Text>
                   </Pressable>
                   {profiles.map((profile) => {
@@ -696,12 +885,12 @@ export function AiSyncDrawer({
 
             {mode === "new" && selectedAgentId ? (
               <View style={styles.card}>
-                <Text style={styles.label}>对话范围</Text>
+                <Text style={styles.label}>{t("historyScopeLabel")}</Text>
                 <View style={styles.wrapRow}>
                   {([
-                    { value: "recent", label: `最近 ${RECENT_TURN_LIMIT} 轮` },
-                    { value: "segment", label: "当前模型分段" },
-                    { value: "all", label: "全部有效历史" },
+                    { value: "recent", label: t("scopeRecent", { count: RECENT_TURN_LIMIT }) },
+                    { value: "segment", label: t("scopeSegment") },
+                    { value: "all", label: t("scopeAll") },
                   ] as const).map((opt) => (
                     <Pressable
                       key={opt.value}
@@ -718,20 +907,20 @@ export function AiSyncDrawer({
                   ))}
                 </View>
                 <Text style={styles.metaText}>
-                  {historyScope === "segment" ? "仅采集最近一次切换提供商之后的对话。" : ""}
-                  超出输入或分页上限时优先保留最近的对话。
+                  {historyScope === "segment" ? t("scopeSegmentHint") : ""}
+                  {t("scopeLimitHint")}
                 </Text>
               </View>
             ) : null}
 
             {selectedAgentId ? (
               <View style={styles.card}>
-                <Text style={styles.label}>上下文级别（切换后重新生成 previewId）</Text>
+                <Text style={styles.label}>{t("contextLevelLabel")}</Text>
                 <View style={styles.wrapRow}>
                   {(
                     [
-                      { value: "L1" as const, label: "L1 · 仅对话" },
-                      { value: "L2" as const, label: "L2 · 轻量项目感知" },
+                      { value: "L1" as const, label: t("levelL1") },
+                      { value: "L2" as const, label: t("levelL2") },
                     ] as const
                   ).map((opt) => {
                     const activeLevel = explicitContextLevel ?? preview?.contextLevel ?? null;
@@ -751,22 +940,20 @@ export function AiSyncDrawer({
                     );
                   })}
                 </View>
-                <Text style={styles.metaText}>
-                  云端/公网模型首次默认 L1，本地回环/私网模型默认 L2。L2 仅含只读项目摘要（目录树、Git 状态、近期提交、README 片段）。
-                </Text>
+                <Text style={styles.metaText}>{t("contextLevelHint")}</Text>
               </View>
             ) : null}
 
             {previewBusy ? (
               <View style={styles.card}>
-                <Text style={styles.metaText}>正在采集对话并生成不可变预览快照（尚未调用模型）...</Text>
+                <Text style={styles.metaText}>{t("buildingPreview")}</Text>
               </View>
             ) : null}
 
             {preview ? (
               <View style={styles.card}>
                 <View style={[styles.row, { justifyContent: "space-between" }]}>
-                  <Text style={[styles.bodyText, { fontWeight: "600" }]}>发送前确认</Text>
+                  <Text style={[styles.bodyText, { fontWeight: "600" }]}>{t("confirmBeforeSend")}</Text>
                   <View
                     style={[
                       styles.badge,
@@ -786,20 +973,26 @@ export function AiSyncDrawer({
                         fontWeight: "600",
                       }}
                     >
-                      {preview.isLoopbackOrPrivateHost ? "本地/内网目标" : "外部/云端目标"}
+                      {preview.isLoopbackOrPrivateHost ? t("localTarget") : t("cloudTarget")}
                     </Text>
                   </View>
                 </View>
 
-                <Text style={styles.bodyText}>目标主机：{preview.resolvedTargetHost}</Text>
-                <Text style={styles.metaText}>完整地址：{preview.resolvedTargetUrl}</Text>
+                <Text style={styles.bodyText}>{t("targetHost", { host: preview.resolvedTargetHost })}</Text>
+                <Text style={styles.metaText}>{t("fullUrl", { url: preview.resolvedTargetUrl })}</Text>
                 <Text style={styles.metaText}>
-                  方案：{preview.profileName} · 协议：{preview.protocol} · 模型：{preview.model}
+                  {t("profileMeta", {
+                    profile: preview.profileName,
+                    protocol: preview.protocol,
+                    model: preview.model,
+                  })}
                 </Text>
                 <Text style={styles.metaText}>
-                  上下文等级：
-                  {preview.contextLevel === "L2" ? "L2（轻量项目感知）" : "L1（仅对话）"} ·
-                  采集轮数：{preview.turnCount} · 总字符：{preview.totalChars}
+                  {t("contextMeta", {
+                    level: preview.contextLevel === "L2" ? t("levelL2Short") : t("levelL1Short"),
+                    turns: preview.turnCount,
+                    chars: preview.totalChars,
+                  })}
                   {preview.capturedFromSeq !== undefined && preview.capturedUpToSeq !== undefined
                     ? ` · seq ${preview.capturedFromSeq}-${preview.capturedUpToSeq}`
                     : ""}
@@ -810,53 +1003,49 @@ export function AiSyncDrawer({
                     {preview.l2Modules && preview.l2Modules.length > 0 ? (
                       preview.l2Modules.map((mod) => (
                         <View key={mod} style={styles.badge}>
-                          <Text style={styles.metaText}>{mod}</Text>
+                          <Text style={styles.metaText}>{translateServerMessage(mod, locale)}</Text>
                         </View>
                       ))
                     ) : (
-                      <Text style={styles.metaText}>L2 模块：当前无额外安全项目摘要</Text>
+                      <Text style={styles.metaText}>{t("l2NoModules")}</Text>
                     )}
                   </View>
                 ) : null}
 
                 {preview.contextLevel === "L2" && !preview.isLoopbackOrPrivateHost ? (
                   <View style={styles.warnBox}>
-                    <Text style={styles.warnText}>
-                      提示：当前为外部/云端目标并已选择 L2 项目感知，请展开确认下方完整待发送正文。
-                    </Text>
+                    <Text style={styles.warnText}>{t("l2CloudWarn")}</Text>
                   </View>
                 ) : null}
 
                 {preview.remainingTurnCount > 0 || preview.hasMorePages ? (
                   <View style={styles.warnBox}>
                     <Text style={styles.warnText}>
-                      超出输入预算：本次仅送审前 {preview.turnCount} 轮完整对话，
                       {preview.remainingTurnCount > 0
-                        ? `剩余 ${preview.remainingTurnCount} 轮待下次同步。`
-                        : "仍有后续分页待下次同步。"}
+                        ? t("budgetWarnTurns", {
+                            turns: preview.turnCount,
+                            remaining: preview.remainingTurnCount,
+                          })
+                        : t("budgetWarnPages", { turns: preview.turnCount })}
                     </Text>
                   </View>
                 ) : null}
 
                 {preview.truncatedOlderHistory ? (
                   <View style={styles.warnBox}>
-                    <Text style={styles.warnText}>受采集范围或输入预算限制，未包含更早的对话。</Text>
+                    <Text style={styles.warnText}>{t("truncatedOlderWarn")}</Text>
                   </View>
                 ) : null}
 
                 {preview.oversizedFirstTurn ? (
                   <View style={styles.warnBox}>
-                    <Text style={styles.warnText}>
-                      告警：队首单轮对话超过输入预算，已截断送审。下一步默认不推进游标，除非你显式勾选跳过该轮剩余部分。
-                    </Text>
+                    <Text style={styles.warnText}>{t("oversizedFirstTurnWarn")}</Text>
                   </View>
                 ) : null}
 
                 {previewStaleBySettings ? (
                   <View style={styles.warnBox}>
-                    <Text style={styles.warnText}>
-                      配置已变化或存在冲突，当前快照已失效，请点击「重新预览」。
-                    </Text>
+                    <Text style={styles.warnText}>{t("previewStaleWarn")}</Text>
                   </View>
                 ) : null}
 
@@ -867,7 +1056,7 @@ export function AiSyncDrawer({
                     onPress={() => setShowFullPrompt((prev) => !prev)}
                   >
                     <Text style={styles.secondaryBtnText}>
-                      {showFullPrompt ? "收起完整待发送正文" : "展开查看完整待发送正文"}
+                      {showFullPrompt ? t("hideFullPrompt") : t("showFullPrompt")}
                     </Text>
                   </Pressable>
                   <Pressable
@@ -876,7 +1065,7 @@ export function AiSyncDrawer({
                     onPress={() => setShowSystemPrompt((prev) => !prev)}
                   >
                     <Text style={styles.secondaryBtnText}>
-                      {showSystemPrompt ? "收起 System Prompt" : "查看 System Prompt"}
+                      {showSystemPrompt ? t("hideSystemPrompt") : t("showSystemPrompt")}
                     </Text>
                   </Pressable>
                 </View>
@@ -912,7 +1101,7 @@ export function AiSyncDrawer({
                         : undefined
                     }
                   >
-                    <Text style={styles.secondaryBtnText}>重新预览</Text>
+                    <Text style={styles.secondaryBtnText}>{t("refreshPreview")}</Text>
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
@@ -939,7 +1128,7 @@ export function AiSyncDrawer({
                     onPress={() => void handleConfirmSend()}
                   >
                     <Text style={styles.primaryBtnText}>
-                      {sending ? "请求模型中..." : "确认并生成建议"}
+                      {sending ? t("sendingModel") : t("confirmSend")}
                     </Text>
                   </Pressable>
                 </View>
@@ -957,7 +1146,7 @@ export function AiSyncDrawer({
                   )
                 }
               >
-                <Text style={styles.secondaryBtnText}>重试生成预览</Text>
+                <Text style={styles.secondaryBtnText}>{t("retryPreview")}</Text>
               </Pressable>
             ) : null}
           </>
@@ -966,9 +1155,9 @@ export function AiSyncDrawer({
         {/* Step 2A: New todo draft review */}
         {newDraft ? (
           <View style={styles.card}>
-            <Text style={[styles.bodyText, { fontWeight: "600" }]}>审核 AI 新任务草稿</Text>
+            <Text style={[styles.bodyText, { fontWeight: "600" }]}>{t("reviewNewDraft")}</Text>
             <Text style={styles.metaText}>
-              来源：{newDraft.targetHost} · {newDraft.model}
+              {t("sourceMeta", { host: newDraft.targetHost, model: newDraft.model })}
               {newDraft.capturedFromSeq !== undefined && newDraft.capturedUpToSeq !== undefined
                 ? ` · seq ${newDraft.capturedFromSeq}-${newDraft.capturedUpToSeq}`
                 : ""}
@@ -976,11 +1165,11 @@ export function AiSyncDrawer({
 
             {newDraft.remainingTurnCount > 0 ? (
               <Text style={styles.warnText}>
-                剩余 {newDraft.remainingTurnCount} 轮对话将在下次同步时继续消费。
+                {t("draftRemainingWarn", { count: newDraft.remainingTurnCount })}
               </Text>
             ) : null}
 
-            <Text style={styles.label}>标题</Text>
+            <Text style={styles.label}>{t("labelTitle")}</Text>
             <TextInput
               value={draftTitle}
               onChangeText={setDraftTitle}
@@ -988,7 +1177,7 @@ export function AiSyncDrawer({
               placeholderTextColor={theme.colors.foregroundMuted}
             />
 
-            <Text style={styles.label}>进度快照</Text>
+            <Text style={styles.label}>{t("labelProgressNote")}</Text>
             <TextInput
               value={draftNote}
               onChangeText={setDraftNote}
@@ -997,9 +1186,9 @@ export function AiSyncDrawer({
               placeholderTextColor={theme.colors.foregroundMuted}
             />
 
-            <Text style={styles.label}>计划步骤（勾选表示已完成，未完成的步骤也会保留）</Text>
+            <Text style={styles.label}>{t("labelSteps")}</Text>
             {draftSteps.length === 0 ? (
-              <Text style={styles.metaText}>无建议步骤</Text>
+              <Text style={styles.metaText}>{t("noSuggestedSteps")}</Text>
             ) : (
               draftSteps.map((step, idx) => (
                 <View key={idx} style={styles.row}>
@@ -1039,7 +1228,7 @@ export function AiSyncDrawer({
                       prev.map((item, i) => i === idx ? { ...item, keep: !item.keep } : item),
                     )}
                   >
-                    <Text style={styles.secondaryBtnText}>{step.keep ? "移除" : "恢复"}</Text>
+                    <Text style={styles.secondaryBtnText}>{step.keep ? t("remove") : t("restore")}</Text>
                   </Pressable>
                 </View>
               ))
@@ -1059,8 +1248,7 @@ export function AiSyncDrawer({
                     color={theme.colors.statusWarning}
                   />
                   <Text style={[styles.warnText, { flex: 1 }]}>
-                    首轮超长已截断：按本次截断内容处理并跳过该轮剩余部分（推进至 seq{" "}
-                    {newDraft.oversizedTurnEndSeq ?? "?"}）
+                    {t("skipOversizedDraft", { seq: newDraft.oversizedTurnEndSeq ?? "?" })}
                   </Text>
                 </View>
               </Pressable>
@@ -1077,12 +1265,12 @@ export function AiSyncDrawer({
                 size={16}
                 color={theme.colors.foregroundMuted}
               />
-              <Text style={styles.metaText}>暂不推进游标（保持该会话未同步提醒）</Text>
+              <Text style={styles.metaText}>{t("deferCursorDraft")}</Text>
             </Pressable>
 
             <View style={[styles.row, { justifyContent: "flex-end", marginTop: 4 }]}>
               <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onClose}>
-                <Text style={styles.secondaryBtnText}>放弃草稿</Text>
+                <Text style={styles.secondaryBtnText}>{t("discardDraft")}</Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -1090,7 +1278,7 @@ export function AiSyncDrawer({
                 style={[styles.primaryBtn, { opacity: applying || readOnly ? 0.5 : 1 }]}
                 onPress={() => void handleCreateFromDraft()}
               >
-                <Text style={styles.primaryBtnText}>{applying ? "创建中..." : "创建任务"}</Text>
+                <Text style={styles.primaryBtnText}>{applying ? t("creating") : t("createTask")}</Text>
               </Pressable>
             </View>
           </View>
@@ -1099,12 +1287,14 @@ export function AiSyncDrawer({
         {/* Step 2B: Sync Diff review */}
         {syncResult ? (
           <View style={styles.card}>
-            <Text style={[styles.bodyText, { fontWeight: "600" }]}>审核 AI 增量 Diff 建议</Text>
+            <Text style={[styles.bodyText, { fontWeight: "600" }]}>{t("reviewDiffTitle")}</Text>
+            <Text style={styles.metaText}>{t("reviewDiffHint")}</Text>
             <Text style={styles.metaText}>
-              AI 判断已完成的步骤已预选，可取消。其他变更请按需勾选后应用。
-            </Text>
-            <Text style={styles.metaText}>
-              来源：{syncResult.targetHost} · {syncResult.model} · 基准 rev {syncResult.baseRevision}
+              {t("sourceSyncMeta", {
+                host: syncResult.targetHost,
+                model: syncResult.model,
+                rev: syncResult.baseRevision,
+              })}
               {syncResult.capturedFromSeq !== undefined && syncResult.capturedUpToSeq !== undefined
                 ? ` · seq ${syncResult.capturedFromSeq}-${syncResult.capturedUpToSeq}`
                 : ""}
@@ -1112,7 +1302,7 @@ export function AiSyncDrawer({
 
             {syncResult.remainingTurnCount > 0 ? (
               <Text style={styles.warnText}>
-                后续仍有 {syncResult.remainingTurnCount} 轮对话待下次同步。
+                {t("diffRemainingWarn", { count: syncResult.remainingTurnCount })}
               </Text>
             ) : null}
 
@@ -1130,10 +1320,10 @@ export function AiSyncDrawer({
                     size={16}
                     color={acceptTitle ? theme.colors.accent : theme.colors.foregroundMuted}
                   />
-                  <Text style={[styles.bodyText, { fontWeight: "600" }]}>采纳标题修改</Text>
+                  <Text style={[styles.bodyText, { fontWeight: "600" }]}>{t("acceptTitle")}</Text>
                 </View>
-                <Text style={styles.metaText}>当前：{syncResult.currentTodo.title}</Text>
-                <Text style={styles.bodyText}>建议：{syncResult.diff.suggestedTitle}</Text>
+                <Text style={styles.metaText}>{t("currentValue", { value: syncResult.currentTodo.title })}</Text>
+                <Text style={styles.bodyText}>{t("suggestedValue", { value: syncResult.diff.suggestedTitle })}</Text>
               </Pressable>
             ) : null}
 
@@ -1149,7 +1339,7 @@ export function AiSyncDrawer({
                   size={16}
                   color={acceptProgressNote ? theme.colors.accent : theme.colors.foregroundMuted}
                 />
-                <Text style={[styles.bodyText, { fontWeight: "600" }]}>采纳新进度快照</Text>
+                <Text style={[styles.bodyText, { fontWeight: "600" }]}>{t("acceptProgressNote")}</Text>
               </View>
               <Text style={styles.bodyText}>{syncResult.diff.progressNote}</Text>
             </Pressable>
@@ -1157,7 +1347,7 @@ export function AiSyncDrawer({
             {syncResult.diff.completeStepIds.length > 0 ? (
               <View style={styles.warnBox}>
                 <Text style={[styles.warnText, { fontWeight: "600" }]}>
-                  高影响变更：建议勾选完成的已有步骤
+                  {t("highImpactComplete")}
                 </Text>
                 {syncResult.diff.completeStepIds.map((stepId) => {
                   const step = syncResult.currentTodo.nextSteps.find((s) => s.id === stepId);
@@ -1185,7 +1375,7 @@ export function AiSyncDrawer({
             {syncResult.diff.removeStepIds.length > 0 ? (
               <View style={styles.warnBox}>
                 <Text style={[styles.warnText, { fontWeight: "600" }]}>
-                  建议移除过时步骤
+                  {t("suggestRemoveSteps")}
                 </Text>
                 {syncResult.diff.removeStepIds.map((stepId) => {
                   const step = syncResult.currentTodo.nextSteps.find((s) => s.id === stepId);
@@ -1222,7 +1412,7 @@ export function AiSyncDrawer({
 
             {syncResult.diff.newSteps.length > 0 ? (
               <View style={styles.card}>
-                <Text style={[styles.bodyText, { fontWeight: "600" }]}>建议新增步骤</Text>
+                <Text style={[styles.bodyText, { fontWeight: "600" }]}>{t("suggestNewSteps")}</Text>
                 {syncResult.diff.newSteps.map((stepItem, idx) => {
                   const checked = acceptNewStepIndexes.has(idx);
                   const stepText = typeof stepItem === "string" ? stepItem : stepItem.text;
@@ -1241,7 +1431,7 @@ export function AiSyncDrawer({
                         color={checked ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
                       <Text style={[styles.bodyText, { flex: 1 }]}>
-                        {stepDone ? `[已完成] ${stepText}` : stepText}
+                        {stepDone ? t("donePrefix", { text: stepText }) : stepText}
                       </Text>
                     </Pressable>
                   );
@@ -1264,16 +1454,13 @@ export function AiSyncDrawer({
                       color={theme.colors.statusWarning}
                     />
                     <Text style={[styles.warnText, { flex: 1 }]}>
-                      按本次截断内容处理并跳过该轮剩余部分（推进游标至 seq{" "}
-                      {syncResult.oversizedTurnEndSeq}）
+                      {t("skipOversizedSync", { seq: syncResult.oversizedTurnEndSeq })}
                     </Text>
                   </View>
                 </Pressable>
               ) : (
                 <View style={styles.warnBox}>
-                  <Text style={styles.warnText}>
-                    超长首轮跨越分页上限未能确认结尾序号，本次不可跳过该轮，游标将保持不推进。
-                  </Text>
+                  <Text style={styles.warnText}>{t("oversizedUnboundedWarn")}</Text>
                 </View>
               )
             ) : null}
@@ -1289,12 +1476,12 @@ export function AiSyncDrawer({
                 size={16}
                 color={theme.colors.foregroundMuted}
               />
-              <Text style={styles.metaText}>暂不推进游标（保留待同步状态以便下次继续审阅）</Text>
+              <Text style={styles.metaText}>{t("deferCursorSync")}</Text>
             </Pressable>
 
             <View style={[styles.row, { justifyContent: "flex-end", marginTop: 4 }]}>
               <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onClose}>
-                <Text style={styles.secondaryBtnText}>放弃更改</Text>
+                <Text style={styles.secondaryBtnText}>{t("discardChanges")}</Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -1303,7 +1490,7 @@ export function AiSyncDrawer({
                 onPress={() => void handleApplyDiff()}
               >
                 <Text style={styles.primaryBtnText}>
-                  {applying ? "应用中..." : "应用选中更改"}
+                  {applying ? t("applying") : t("applyChanges")}
                 </Text>
               </Pressable>
             </View>

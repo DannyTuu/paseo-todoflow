@@ -1,6 +1,8 @@
 import {
+  defineTranslations,
   useAgent,
   useRpc,
+  useTranslation,
   useWorkspace,
   useWorkspaceLayout,
   type PluginComposerPillItemProps,
@@ -21,7 +23,53 @@ import {
   todosLinkAgentRpc,
 } from "../shared/contracts";
 import { ensureTodoPanelInExplorer } from "./explorer-auto-open";
+import { translateServerMessage } from "./i18n";
 import { useTodosWatch } from "./watch-store";
+
+const captureMessages = defineTranslations({
+  resources: {
+    en: {
+      quickCapture: "Quick capture",
+      resolving: "Resolving…",
+      newTask: "New task",
+      mountExisting: "Link existing ({{count}})",
+      readOnly: "Storage is in read-only protection mode. Writing is disabled.",
+      titleRequired: "Enter a task title.",
+      titlePlaceholder: "Task title",
+      notePlaceholderCreate: "Optional: current progress or quick note",
+      notePlaceholderLink: "Optional: progress note to append",
+      creating: "Creating…",
+      createAndLink: "Create & link this chat",
+      noTasksInProject: "No tasks in this project yet.",
+      alreadyLinked: " · Linked (will append note)",
+      selected: " · Selected",
+      linking: "Linking…",
+      confirmAppend: "Append note to selected task",
+      confirmLink: "Link to selected task",
+      pillTitle: "Quickly create or link a TodoFlow task",
+    },
+    zh: {
+      quickCapture: "快速记录任务",
+      resolving: "解析中...",
+      newTask: "新建任务",
+      mountExisting: "挂载已有 ({{count}})",
+      readOnly: "存储处于只读保护态，暂不可写入。",
+      titleRequired: "请输入任务标题。",
+      titlePlaceholder: "任务标题",
+      notePlaceholderCreate: "可选：当前进度或快速说明",
+      notePlaceholderLink: "可选：顺便追加的进度说明",
+      creating: "创建中...",
+      createAndLink: "创建并关联当前对话",
+      noTasksInProject: "本项目暂无任务卡片。",
+      alreadyLinked: " · 已关联（将追加说明）",
+      selected: " · 已选中",
+      linking: "挂载中...",
+      confirmAppend: "确认追加说明到选中任务",
+      confirmLink: "确认挂载到选中任务",
+      pillTitle: "快速创建或关联 TodoFlow 任务",
+    },
+  },
+});
 
 export function TodosPillPopover({
   theme,
@@ -30,6 +78,7 @@ export function TodosPillPopover({
   agentId,
   close,
 }: PluginComposerPillPopoverProps) {
+  const { t, locale } = useTranslation(captureMessages);
   const workspaceDir = useWorkspace(workspaceId, (ws) => ws.directory);
   const agentTitle = useAgent(agentId, (agent) => agent.title);
   const watch = useTodosWatch();
@@ -95,7 +144,7 @@ export function TodosPillPopover({
     if (!projectKey) return;
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
-      setErrorMsg("请输入任务标题。");
+      setErrorMsg(t("titleRequired"));
       return;
     }
     setBusy(true);
@@ -155,10 +204,10 @@ export function TodosPillPopover({
     <View style={{ flex: 1, minHeight: 0, padding: 12, gap: 10, backgroundColor: theme.colors.surface0 }}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <Text style={{ color: theme.colors.foreground, fontSize: fontBase, fontWeight: "600" }}>
-          快速记录任务
+          {t("quickCapture")}
         </Text>
         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: fontSm, flexShrink: 1 }}>
-          {projectName || "解析中..."}
+          {projectName || t("resolving")}
         </Text>
       </View>
 
@@ -187,7 +236,7 @@ export function TodosPillPopover({
               color: mode === "create" ? theme.colors.accentForeground : theme.colors.foreground,
             }}
           >
-            新建任务
+            {t("newTask")}
           </Text>
         </Pressable>
         <Pressable
@@ -214,18 +263,20 @@ export function TodosPillPopover({
               color: mode === "link" ? theme.colors.accentForeground : theme.colors.foreground,
             }}
           >
-            挂载已有 ({linkableTodos.length})
+            {t("mountExisting", { count: linkableTodos.length })}
           </Text>
         </Pressable>
       </View>
 
       {readOnly ? (
         <Text style={{ color: theme.colors.statusWarning, fontSize: fontSm }}>
-          存储处于只读保护态，暂不可写入。
+          {t("readOnly")}
         </Text>
       ) : null}
       {errorMsg ? (
-        <Text style={{ color: theme.colors.statusDanger, fontSize: fontSm }}>{errorMsg}</Text>
+        <Text style={{ color: theme.colors.statusDanger, fontSize: fontSm }}>
+          {translateServerMessage(errorMsg, locale)}
+        </Text>
       ) : null}
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 8 }}>
@@ -234,7 +285,7 @@ export function TodosPillPopover({
             <TextInput
               value={title}
               onChangeText={setTitle}
-              placeholder="任务标题"
+              placeholder={t("titlePlaceholder")}
               placeholderTextColor={theme.colors.foregroundMuted}
               editable={!readOnly}
               style={{
@@ -251,7 +302,7 @@ export function TodosPillPopover({
             <TextInput
               value={note}
               onChangeText={setNote}
-              placeholder="可选：当前进度或快速说明"
+              placeholder={t("notePlaceholderCreate")}
               placeholderTextColor={theme.colors.foregroundMuted}
               multiline
               editable={!readOnly}
@@ -281,7 +332,7 @@ export function TodosPillPopover({
               }}
             >
               <Text style={{ color: theme.colors.accentForeground, fontSize: fontSm, fontWeight: "600" }}>
-                {busy ? "创建中..." : "创建并关联当前对话"}
+                {busy ? t("creating") : t("createAndLink")}
               </Text>
             </Pressable>
           </>
@@ -290,7 +341,7 @@ export function TodosPillPopover({
             <TextInput
               value={note}
               onChangeText={setNote}
-              placeholder="可选：顺便追加的进度说明"
+              placeholder={t("notePlaceholderLink")}
               placeholderTextColor={theme.colors.foregroundMuted}
               multiline
               editable={!readOnly}
@@ -309,7 +360,7 @@ export function TodosPillPopover({
             />
             {linkableTodos.length === 0 ? (
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
-                本项目暂无任务卡片。
+                {t("noTasksInProject")}
               </Text>
             ) : (
               <>
@@ -348,8 +399,8 @@ export function TodosPillPopover({
                         </Text>
                         <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, fontSm - 1) }}>
                           rev {todo.revision}
-                          {alreadyLinked ? " · 已关联（将追加说明）" : ""}
-                          {selected ? " · 已选中" : ""}
+                          {alreadyLinked ? t("alreadyLinked") : ""}
+                          {selected ? t("selected") : ""}
                         </Text>
                       </View>
                     </Pressable>
@@ -373,10 +424,10 @@ export function TodosPillPopover({
                 >
                   <Text style={{ color: theme.colors.accentForeground, fontSize: fontSm, fontWeight: "600" }}>
                     {busy
-                      ? "挂载中..."
+                      ? t("linking")
                       : selectedAlreadyLinked
-                        ? "确认追加说明到选中任务"
-                        : "确认挂载到选中任务"}
+                        ? t("confirmAppend")
+                        : t("confirmLink")}
                   </Text>
                 </Pressable>
               </>
@@ -389,6 +440,7 @@ export function TodosPillPopover({
 }
 
 export function TodosComposerPill({ workspaceId, openPopover }: PluginComposerPillItemProps) {
+  const { t } = useTranslation(captureMessages);
   const workspaceLayout = useWorkspaceLayout(workspaceId);
 
   useEffect(() => {
@@ -399,7 +451,7 @@ export function TodosComposerPill({ workspaceId, openPopover }: PluginComposerPi
     <ComposerPill
       icon={TODOFLOW_ICON}
       label="TodoFlow"
-      title="快速创建或关联 TodoFlow 任务"
+      title={t("pillTitle")}
       onPress={() => openPopover(TodosPillPopover)}
     />
   );

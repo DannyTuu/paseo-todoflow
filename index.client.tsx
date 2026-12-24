@@ -1,6 +1,7 @@
-import type {
-  PluginClientContext,
-  PluginWorkspacePanelProps,
+import {
+  defineTranslations,
+  type PluginClientContext,
+  type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { TodosComposerPill } from "./client/CaptureControls";
 import {
@@ -22,6 +23,21 @@ import {
 } from "./shared/contracts";
 
 const PANEL_ID = "todos";
+
+const entryMessages = defineTranslations({
+  resources: {
+    en: {
+      slashDescription: "Create a task or append progress to the task linked to this chat",
+      slashArgHint: "[progress note]",
+      commandTitle: "Open TodoFlow",
+    },
+    zh: {
+      slashDescription: "创建待办或将进度追加到当前对话关联的待办卡片",
+      slashArgHint: "[进展说明]",
+      commandTitle: "打开 TodoFlow",
+    },
+  },
+});
 
 export default function contribute(client: PluginClientContext) {
   let disposed = false;
@@ -60,6 +76,7 @@ export default function contribute(client: PluginClientContext) {
         {
           onClosed(closed) {
             if (disposed) return;
+            // Store the Chinese fallback key message so TodoPanel can switch it reactively across zh <-> en.
             watchStore.setStatus(
               "error",
               closed.error ? closed.error.message : "订阅已断开，正在重连...",
@@ -156,8 +173,8 @@ export default function contribute(client: PluginClientContext) {
   const stopSlash = client.addSlashCommand({
     name: "todo",
     context: "agent",
-    description: "创建待办或将进度追加到当前对话关联的待办卡片",
-    argumentHint: "[进展说明]",
+    description: entryMessages.message("slashDescription"),
+    argumentHint: entryMessages.message("slashArgHint"),
     async onSubmit({ workspace, agent, workspaceLayout, rpc, args }) {
       const trimmedArgs = args.trim();
       const snapshot = watchStore.getSnapshot().event;
@@ -277,7 +294,7 @@ export default function contribute(client: PluginClientContext) {
 
   const stopCommand = client.addCommandCenterItem({
     id: "open-todos",
-    title: "打开 TodoFlow",
+    title: entryMessages.message("commandTitle"),
     icon: TODOFLOW_ICON,
     context: "workspace",
     keywords: ["todoflow", "todo", "todos", "task", "待办"],

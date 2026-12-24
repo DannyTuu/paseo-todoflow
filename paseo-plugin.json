@@ -4,10 +4,7 @@
   "description": "TodoFlow: local-first task tracking with 1:N agent linking, archived conversation handling, incremental AI sync, and L2 project context awareness",
   "icon": "assets/icon.png",
   "media": [
-    "assets/zh-CN/04-progress.png",
-    "assets/zh-CN/01-projects.png",
-    "assets/zh-CN/02-capture.png",
-    "assets/zh-CN/03-link.png"
+    "assets/en/04-progress.png"
   ],
   "translations": {
     "zh-CN": {

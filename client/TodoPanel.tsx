@@ -1,4 +1,6 @@
 import {
+  defineTranslations,
+  useTranslation,
   useAgent,
   useAgents,
   useRpc,
@@ -26,8 +28,148 @@ import {
 import { trimAiNewStepsToOpenLimit, type ProjectTodo, type TodoAnchor } from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
 import { AiSyncDrawer } from "./AiSyncDrawer";
+import { translateServerMessage } from "./i18n";
 import { TodoCardEditor } from "./TodoCardEditor";
 import { formatShortDate, useTodosWatch } from "./watch-store";
+
+const panelMessages = defineTranslations({
+  resources: {
+    en: {
+      allTitle: "All projects · TodoFlow",
+      aiNew: "New with AI",
+      create: "+ New",
+      settings: "Open settings",
+      current: "Current project",
+      all: "All projects",
+      tags: "All tags",
+      focus: "Active chat: ",
+      none: "None",
+      connecting: " · Connecting…",
+      unconfirmed: " · Project unconfirmed",
+      loading: "Loading tasks…",
+      empty: "No matching tasks",
+      hint: "Select + New or use /todo to capture a task.",
+      collapse: "Show less",
+      expand: "Show more",
+      progress: "Plan progress: ",
+      edit: "Edit",
+      sync: "AI sync",
+      syncing: "Syncing",
+      archived: "Archived",
+      unread: "New chat activity",
+      reset: "History changed · Reset baseline",
+      read: "Mark read",
+      baseline: "Confirm baseline",
+      hide: "Hide other chats",
+      needsResyncShort: "Needs reset",
+      newActivityShort: "New activity",
+      processing: "Working…",
+      expandMoreAnchors: "Show {{count}} more linked chats",
+      expandMoreAnchorsPending: "Show {{count}} more linked chats ({{pending}} pending)",
+      baselineConfirmed: "Confirmed new baseline for \"{{chat}}\"",
+      markedRead: "Marked \"{{chat}}\" as read",
+      staleSyncError: "Settings or task changed. Refresh before syncing.",
+      syncedOk: "Synced \"{{title}}\"",
+      syncedOkMore: "Synced \"{{title}}\". More chat activity is waiting to sync.",
+      titleRequired: "Enter a task title.",
+      createdOk: "Created task \"{{title}}\"",
+      selectChatRequired: "Select a chat to link first.",
+      appendedOk: "Appended progress to \"{{title}}\"",
+      linkedOk: "Linked chat to \"{{title}}\"",
+      watchError: "Subscription error: {{error}}",
+      readOnlyBanner: "Storage is in read-only protection mode ({{status}})",
+      backupFile: "Backup file: {{path}}",
+      resolveError: "Failed to resolve project: {{error}}",
+      modalCreateTitle: "New task",
+      modalMountTitle: "Link to existing task",
+      tabCreate: "New task",
+      tabMount: "Link existing",
+      linkedChat: "Linked chat: ",
+      manualOnly: "Manual only (no link)",
+      switchToManual: "Switch to manual",
+      pickChatFromWorkspace: "Pick a chat from this workspace:",
+      titlePlaceholder: "Task title",
+      notePlaceholderCreate: "Optional: current progress or quick note",
+      notePlaceholderMount: "Optional: progress note to append",
+      creating: "Creating…",
+      createTask: "Create task",
+      multiLinkedHint: "This chat is linked to multiple tasks. Choose the card to append to:",
+      noMountCandidates: "No tasks available to link.",
+      alreadyLinked: " · Linked (will append note)",
+      selected: " · Selected",
+      linking: "Linking…",
+      confirmAppend: "Append note",
+      confirmMount: "Confirm link",
+    },
+    zh: {
+      allTitle: "全部项目 · TodoFlow",
+      aiNew: "AI 新建",
+      create: "+ 新建",
+      settings: "打开设置",
+      current: "当前项目",
+      all: "全部项目",
+      tags: "全部标签",
+      focus: "焦点会话：",
+      none: "无原生 Agent 焦点",
+      connecting: " · 正在连接...",
+      unconfirmed: " · 项目身份未确认",
+      loading: "正在加载任务...",
+      empty: "暂无匹配的任务卡片",
+      hint: "点击右上角「+ 新建」或使用 /todo 快速记录",
+      collapse: "收起进度",
+      expand: "展开全文",
+      progress: "计划进度：",
+      edit: "编辑",
+      sync: "AI 同步",
+      syncing: "同步中",
+      archived: "已归档",
+      unread: "有新对话进展",
+      reset: "历史已回退/重置 · 需重校",
+      read: "已阅",
+      baseline: "确认基线",
+      hide: "收起历史会话",
+      needsResyncShort: "需重校",
+      newActivityShort: "有新进展",
+      processing: "处理中...",
+      expandMoreAnchors: "展开其余 {{count}} 个关联会话",
+      expandMoreAnchorsPending: "展开其余 {{count}} 个关联会话（{{pending}} 个待处理）",
+      baselineConfirmed: "已确认会话「{{chat}}」的新基线",
+      markedRead: "已标记会话「{{chat}}」为已阅",
+      staleSyncError: "设置或任务已更新，请刷新后再同步。",
+      syncedOk: "已同步「{{title}}」",
+      syncedOkMore: "已同步「{{title}}」，仍有新对话待同步。",
+      titleRequired: "请输入任务标题。",
+      createdOk: "已创建任务「{{title}}」",
+      selectChatRequired: "请先选择一个要关联的对话。",
+      appendedOk: "已将进度追加到「{{title}}」",
+      linkedOk: "已关联当前对话至「{{title}}」",
+      watchError: "订阅异常：{{error}}",
+      readOnlyBanner: "存储处于只读保护态（{{status}}）",
+      backupFile: "备份文件：{{path}}",
+      resolveError: "项目解析失败：{{error}}",
+      modalCreateTitle: "新建任务",
+      modalMountTitle: "挂载到已有任务",
+      tabCreate: "新建任务",
+      tabMount: "挂载已有",
+      linkedChat: "关联对话：",
+      manualOnly: "纯手动（不关联）",
+      switchToManual: "改为纯手动",
+      pickChatFromWorkspace: "从当前工作区选择会话：",
+      titlePlaceholder: "任务标题",
+      notePlaceholderCreate: "可选：当前进度或快速说明",
+      notePlaceholderMount: "可选：追加到目标卡片的进度说明",
+      creating: "创建中...",
+      createTask: "创建任务",
+      multiLinkedHint: "当前对话关联了多个任务，请选择要追加的目标卡片：",
+      noMountCandidates: "没有可挂载的任务。",
+      alreadyLinked: " · 已关联（将追加说明）",
+      selected: " · 已选中",
+      linking: "挂载中...",
+      confirmAppend: "确认追加说明",
+      confirmMount: "确认挂载",
+    },
+  },
+});
 
 export const todoPanelParamsSchema = z.object({
   action: z.enum(["open", "create", "mount"]).optional(),
@@ -140,6 +282,7 @@ export function TodoPanel({
   navigation,
   onOpenSettings,
 }: TodoPanelProps) {
+  const { t, locale } = useTranslation(panelMessages);
   const workspaceDir = useWorkspace(workspaceId, (workspace) => workspace.directory);
   const workspaceName = useWorkspace(workspaceId, (workspace) => workspace.name);
 
@@ -509,16 +652,17 @@ export function TodoPanel({
         confirmBaselineReset: anchor.needsResync,
       });
       if (!result.ok) {
-        setBannerError(result.message);
+        setBannerError(translateServerMessage(result.message, locale));
         return;
       }
+      const chat = anchor.chatTitle || anchor.agentId;
       setBannerSuccess(
         anchor.needsResync
-          ? `已确认会话「${anchor.chatTitle || anchor.agentId}」的新基线`
-          : `已标记会话「${anchor.chatTitle || anchor.agentId}」为已阅`,
+          ? t("baselineConfirmed", { chat })
+          : t("markedRead", { chat }),
       );
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      setBannerError(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
     } finally {
       setMarkingAnchorKey((prev) => (prev === key ? null : prev));
     }
@@ -548,13 +692,14 @@ export function TodoPanel({
       });
       if (!preview.ok) {
         if (preview.code === "no_new_turns") {
-          setBannerSuccess(preview.message);
-          return { ok: true, message: preview.message };
+          const msg = translateServerMessage(preview.message, locale);
+          setBannerSuccess(msg);
+          return { ok: true, message: msg };
         }
         throw new Error(preview.message);
       }
       if (preview.settingsRevision !== settings.revision || preview.baseRevision !== todo.revision) {
-        throw new Error("设置或任务已更新，请刷新后再同步。");
+        throw new Error(t("staleSyncError"));
       }
       if (preview.oversizedFirstTurn) {
         openReview();
@@ -584,11 +729,13 @@ export function TodoPanel({
         deferCursorAdvance: false,
       });
       if (!result.ok) throw new Error(result.message);
-      const message = `已同步「${result.todo.title}」${result.hasUnsyncedActivity ? "，仍有新对话待同步" : ""}。`;
+      const message = result.hasUnsyncedActivity
+        ? t("syncedOkMore", { title: result.todo.title })
+        : t("syncedOk", { title: result.todo.title });
       setBannerSuccess(message);
       return { ok: true, message, todo: result.todo };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = translateServerMessage(err instanceof Error ? err.message : String(err), locale);
       setBannerError(message);
       return { ok: false, message };
     } finally {
@@ -611,10 +758,10 @@ export function TodoPanel({
         nextSteps,
       });
       if (!result.ok) {
-        setBannerError(result.message);
+        setBannerError(translateServerMessage(result.message, locale));
       }
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      setBannerError(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
     }
   }
 
@@ -622,7 +769,7 @@ export function TodoPanel({
     if (!activeProjectKey) return;
     const trimmedTitle = capture.title.trim();
     if (!trimmedTitle) {
-      setCaptureError("请输入任务标题。");
+      setCaptureError(t("titleRequired"));
       return;
     }
     setCaptureBusy(true);
@@ -646,13 +793,13 @@ export function TodoPanel({
           : {}),
       });
       if (!res.ok) {
-        setCaptureError(res.message);
+        setCaptureError(translateServerMessage(res.message, locale));
         return;
       }
       setCapture(CLOSED_CAPTURE_STATE);
-      setBannerSuccess(`已创建任务「${res.todo.title}」`);
+      setBannerSuccess(t("createdOk", { title: res.todo.title }));
     } catch (err) {
-      setCaptureError(err instanceof Error ? err.message : String(err));
+      setCaptureError(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
     } finally {
       setCaptureBusy(false);
     }
@@ -660,7 +807,7 @@ export function TodoPanel({
 
   async function submitMount(todo: ProjectTodo) {
     if (!capture.agentId) {
-      setCaptureError("请先选择一个要关联的对话。");
+      setCaptureError(t("selectChatRequired"));
       return;
     }
     setCaptureBusy(true);
@@ -676,17 +823,17 @@ export function TodoPanel({
         appendNote: capture.note.trim() || undefined,
       });
       if (!res.ok) {
-        setCaptureError(res.message);
+        setCaptureError(translateServerMessage(res.message, locale));
         return;
       }
       setCapture(CLOSED_CAPTURE_STATE);
       setBannerSuccess(
         res.appendedToExisting
-          ? `已将进度追加到「${res.todo.title}」`
-          : `已关联当前对话至「${res.todo.title}」`,
+          ? t("appendedOk", { title: res.todo.title })
+          : t("linkedOk", { title: res.todo.title }),
       );
     } catch (err) {
-      setCaptureError(err instanceof Error ? err.message : String(err));
+      setCaptureError(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
     } finally {
       setCaptureBusy(false);
     }
@@ -821,7 +968,7 @@ export function TodoPanel({
                   fontWeight: "600",
                 }}
               >
-                历史已回退/重置 · 需重校
+                {t("reset")}
               </Text>
             </View>
           ) : hasUnsyncedActivity ? (
@@ -847,7 +994,7 @@ export function TodoPanel({
                   fontWeight: "600",
                 }}
               >
-                有新对话进展
+                {t("unread")}
               </Text>
             </View>
           ) : null}
@@ -881,7 +1028,7 @@ export function TodoPanel({
               style={{ alignSelf: "flex-start", paddingVertical: 4 }}
             >
               <Text style={{ color: theme.colors.accent, fontSize: styles.fontSm }}>
-                {noteExpanded ? "收起进度" : "展开全文"}
+                {noteExpanded ? t("collapse") : t("expand")}
               </Text>
             </Pressable>
           </View>
@@ -890,7 +1037,7 @@ export function TodoPanel({
         {todo.nextSteps.length > 0 ? (
           <View style={{ gap: 4 }}>
             <Text style={styles.metaText}>
-              计划进度：{doneSteps}/{todo.nextSteps.length}
+              {t("progress")}{doneSteps}/{todo.nextSteps.length}
             </Text>
             {todo.nextSteps.map((step) => (
               <Pressable
@@ -992,7 +1139,7 @@ export function TodoPanel({
                             fontSize: Math.max(10, styles.fontSm - 2),
                           }}
                         >
-                          已归档
+                          {t("archived")}
                         </Text>
                       </View>
                     ) : anchor.needsResync ? (
@@ -1003,7 +1150,7 @@ export function TodoPanel({
                           fontWeight: "600",
                         }}
                       >
-                        需重校
+                        {t("needsResyncShort")}
                       </Text>
                     ) : anchor.hasUnsyncedActivity ? (
                       <Text
@@ -1013,7 +1160,7 @@ export function TodoPanel({
                           fontWeight: "600",
                         }}
                       >
-                        有新进展
+                        {t("newActivityShort")}
                       </Text>
                     ) : (
                       <Text style={styles.metaText}>{formatShortDate(anchor.linkedAt)}</Text>
@@ -1034,7 +1181,7 @@ export function TodoPanel({
                       ]}
                     >
                       <Text style={{ color: theme.colors.foreground, fontSize: Math.max(10, styles.fontSm - 1) }}>
-                        {isMarking ? "处理中..." : anchor.needsResync ? "确认基线" : "已阅"}
+                        {isMarking ? t("processing") : anchor.needsResync ? t("baseline") : t("read")}
                       </Text>
                     </Pressable>
                   ) : null}
@@ -1061,7 +1208,7 @@ export function TodoPanel({
                           <ActivityIndicator size="small" color={theme.colors.accent} />
                         ) : null}
                         <Text style={{ color: theme.colors.accent, fontSize: Math.max(10, styles.fontSm - 1) }}>
-                          {isSyncingThis ? "同步中" : "AI 同步"}
+                          {isSyncingThis ? t("syncing") : t("sync")}
                         </Text>
                       </Pressable>
                     );
@@ -1073,8 +1220,13 @@ export function TodoPanel({
               <Pressable accessibilityRole="button" onPress={() => toggleExpandedAnchors(todo.id)}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, styles.fontSm - 1) }}>
                   {isExpanded
-                    ? "收起历史会话"
-                    : `展开其余 ${sortedAnchors.length - 1} 个关联会话${hiddenPendingCount > 0 ? `（${hiddenPendingCount} 个待处理）` : ""}`}
+                    ? t("hide")
+                    : hiddenPendingCount > 0
+                      ? t("expandMoreAnchorsPending", {
+                          count: sortedAnchors.length - 1,
+                          pending: hiddenPendingCount,
+                        })
+                      : t("expandMoreAnchors", { count: sortedAnchors.length - 1 })}
                 </Text>
               </Pressable>
             ) : null}
@@ -1087,7 +1239,7 @@ export function TodoPanel({
             style={styles.secondaryBtn}
             onPress={() => setEditingTodoId(todo.id)}
           >
-            <Text style={styles.secondaryBtnText}>编辑</Text>
+            <Text style={styles.secondaryBtnText}>{t("edit")}</Text>
           </Pressable>
         </View>
       </View>
@@ -1098,7 +1250,7 @@ export function TodoPanel({
       <View style={styles.header}>
         <View style={styles.row}>
           <Text numberOfLines={1} style={styles.title}>
-            {scope === "project" ? projectInfo?.projectName || workspaceName || "TodoFlow" : "全部项目 · TodoFlow"}
+            {scope === "project" ? projectInfo?.projectName || workspaceName || "TodoFlow" : t("allTitle")}
           </Text>
           <Pressable
             accessibilityRole="button"
@@ -1112,7 +1264,7 @@ export function TodoPanel({
               })
             }
           >
-            <Text style={styles.secondaryBtnText}>AI 新建</Text>
+            <Text style={styles.secondaryBtnText}>{t("aiNew")}</Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
@@ -1132,11 +1284,11 @@ export function TodoPanel({
               });
             }}
           >
-            <Text style={styles.primaryBtnText}>+ 新建</Text>
+            <Text style={styles.primaryBtnText}>{t("create")}</Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="打开设置"
+            accessibilityLabel={t("settings")}
             style={[styles.secondaryBtn, { paddingHorizontal: 7, paddingVertical: 5 }]}
             onPress={() => onOpenSettings?.()}
           >
@@ -1150,14 +1302,14 @@ export function TodoPanel({
             style={[styles.chip, scope === "project" ? styles.chipActive : null]}
             onPress={() => setScope("project")}
           >
-            <Text style={scope === "project" ? styles.chipTextActive : styles.chipText}>当前项目</Text>
+            <Text style={scope === "project" ? styles.chipTextActive : styles.chipText}>{t("current")}</Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
             style={[styles.chip, scope === "all" ? styles.chipActive : null]}
             onPress={() => setScope("all")}
           >
-            <Text style={scope === "all" ? styles.chipTextActive : styles.chipText}>全部项目</Text>
+            <Text style={scope === "all" ? styles.chipTextActive : styles.chipText}>{t("all")}</Text>
           </Pressable>
         </View>
 
@@ -1169,7 +1321,7 @@ export function TodoPanel({
               onPress={() => setSelectedTag(null)}
             >
               <Text style={selectedTag === null ? styles.chipTextActive : styles.chipText}>
-                全部标签
+                {t("tags")}
               </Text>
             </Pressable>
             {availableTags.map((tag) => {
@@ -1189,12 +1341,12 @@ export function TodoPanel({
         ) : null}
 
         <Text numberOfLines={1} style={styles.metaText}>
-          焦点会话：
+          {t("focus")}
           {focusedAgentId
             ? `${focusedAgentTitle || focusedAgentId.slice(0, 10)}`
-            : `无原生 Agent 焦点${focusedPanelId ? ` (${focusedPanelId})` : ""}`}
-          {watch.status === "connecting" ? " · 正在连接..." : ""}
-          {projectInfo?.status === "unconfirmed" ? " · 项目身份未确认" : ""}
+            : `${t("none")}${focusedPanelId ? ` (${focusedPanelId})` : ""}`}
+          {watch.status === "connecting" ? t("connecting") : ""}
+          {projectInfo?.status === "unconfirmed" ? t("unconfirmed") : ""}
         </Text>
       </View>
   );
@@ -1213,37 +1365,43 @@ export function TodoPanel({
             {listControls}
             {watch.status === "error" && watch.error ? (
               <View style={styles.bannerError}>
-                <Text style={styles.errorText}>订阅异常：{watch.error}</Text>
+                <Text style={styles.errorText}>
+                  {t("watchError", { error: translateServerMessage(watch.error, locale) })}
+                </Text>
               </View>
             ) : null}
 
             {readOnly ? (
               <View style={styles.bannerWarn}>
                 <Text style={[styles.warnText, { fontWeight: "600" }]}>
-                  存储处于只读保护态（{health.status}）
+                  {t("readOnlyBanner", { status: health.status })}
                 </Text>
-                {health.message ? <Text style={styles.warnText}>{health.message}</Text> : null}
+                {health.message ? (
+                  <Text style={styles.warnText}>{translateServerMessage(health.message, locale)}</Text>
+                ) : null}
                 {health.backupPath ? (
-                  <Text style={styles.metaText}>备份文件：{health.backupPath}</Text>
+                  <Text style={styles.metaText}>{t("backupFile", { path: health.backupPath })}</Text>
                 ) : null}
               </View>
             ) : null}
 
             {resolveError ? (
               <View style={styles.bannerError}>
-                <Text style={styles.errorText}>项目解析失败：{resolveError}</Text>
+                <Text style={styles.errorText}>
+                  {t("resolveError", { error: translateServerMessage(resolveError, locale) })}
+                </Text>
               </View>
             ) : null}
 
             {bannerError ? (
               <View style={styles.bannerError}>
-                <Text style={styles.errorText}>{bannerError}</Text>
+                <Text style={styles.errorText}>{translateServerMessage(bannerError, locale)}</Text>
               </View>
             ) : null}
 
             {bannerSuccess ? (
               <View style={styles.bannerOk}>
-                <Text style={styles.okText}>{bannerSuccess}</Text>
+                <Text style={styles.okText}>{translateServerMessage(bannerSuccess, locale)}</Text>
               </View>
             ) : null}
           </View>
@@ -1251,15 +1409,15 @@ export function TodoPanel({
         ListEmptyComponent={
           <View style={[styles.card, { alignItems: "center", paddingVertical: 24 }]}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: styles.fontSm }}>
-              {watch.status === "connecting" ? "正在加载任务..." : "暂无匹配的任务卡片"}
+              {watch.status === "connecting" ? t("loading") : t("empty")}
             </Text>
-            <Text style={styles.metaText}>点击右上角「+ 新建」或使用 /todo 快速记录</Text>
+            <Text style={styles.metaText}>{t("hint")}</Text>
           </View>
         }
       />
 
       <Modal
-        title={capture.mode === "create" ? "新建任务" : "挂载到已有任务"}
+        title={capture.mode === "create" ? t("modalCreateTitle") : t("modalMountTitle")}
         open={capture.open}
         onOpenChange={(open) => {
           if (!open) setCapture(CLOSED_CAPTURE_STATE);
@@ -1280,7 +1438,9 @@ export function TodoPanel({
                   }))
                 }
               >
-                <Text style={capture.mode === "create" ? styles.chipTextActive : styles.chipText}>新建任务</Text>
+                <Text style={capture.mode === "create" ? styles.chipTextActive : styles.chipText}>
+                  {t("tabCreate")}
+                </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -1293,17 +1453,22 @@ export function TodoPanel({
                   }))
                 }
               >
-                <Text style={capture.mode === "mount" ? styles.chipTextActive : styles.chipText}>挂载已有</Text>
+                <Text style={capture.mode === "mount" ? styles.chipTextActive : styles.chipText}>
+                  {t("tabMount")}
+                </Text>
               </Pressable>
             </View>
 
-            {captureError ? <Text style={styles.errorText}>{captureError}</Text> : null}
+            {captureError ? (
+              <Text style={styles.errorText}>{translateServerMessage(captureError, locale)}</Text>
+            ) : null}
 
             <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 10, paddingBottom: 16 }}>
               <View style={{ gap: 6 }}>
                 <View style={[styles.row, { justifyContent: "space-between" }]}>
                   <Text style={styles.metaText}>
-                    关联对话：{capture.agentId ? capture.agentTitle || capture.agentId : "纯手动（不关联）"}
+                    {t("linkedChat")}
+                    {capture.agentId ? capture.agentTitle || capture.agentId : t("manualOnly")}
                   </Text>
                   {capture.agentId ? (
                     <Pressable
@@ -1311,7 +1476,7 @@ export function TodoPanel({
                       onPress={() => setCapture((prev) => ({ ...prev, agentId: null, agentTitle: null }))}
                     >
                       <Text style={{ color: theme.colors.accent, fontSize: Math.max(10, styles.fontSm - 1) }}>
-                        改为纯手动
+                        {t("switchToManual")}
                       </Text>
                     </Pressable>
                   ) : null}
@@ -1319,7 +1484,7 @@ export function TodoPanel({
 
                 {!focusedAgentId && workspaceAgentRefs.length > 0 ? (
                   <View style={{ gap: 4 }}>
-                    <Text style={styles.metaText}>从当前工作区选择会话：</Text>
+                    <Text style={styles.metaText}>{t("pickChatFromWorkspace")}</Text>
                     {workspaceAgentRefs.map((agentRef) => (
                       <PickerAgentRow
                         key={agentRef.id}
@@ -1340,14 +1505,14 @@ export function TodoPanel({
                   <TextInput
                     value={capture.title}
                     onChangeText={(text) => setCapture((prev) => ({ ...prev, title: text }))}
-                    placeholder="任务标题"
+                    placeholder={t("titlePlaceholder")}
                     placeholderTextColor={theme.colors.foregroundMuted}
                     style={styles.input}
                   />
                   <TextInput
                     value={capture.note}
                     onChangeText={(text) => setCapture((prev) => ({ ...prev, note: text }))}
-                    placeholder="可选：当前进度或快速说明"
+                    placeholder={t("notePlaceholderCreate")}
                     placeholderTextColor={theme.colors.foregroundMuted}
                     multiline
                     style={styles.multilineInput}
@@ -1359,7 +1524,7 @@ export function TodoPanel({
                     onPress={() => void submitCreate()}
                   >
                     <Text style={styles.primaryBtnText}>
-                      {captureBusy ? "创建中..." : "创建任务"}
+                      {captureBusy ? t("creating") : t("createTask")}
                     </Text>
                   </Pressable>
                 </>
@@ -1368,19 +1533,19 @@ export function TodoPanel({
                   <TextInput
                     value={capture.note}
                     onChangeText={(text) => setCapture((prev) => ({ ...prev, note: text }))}
-                    placeholder="可选：追加到目标卡片的进度说明"
+                    placeholder={t("notePlaceholderMount")}
                     placeholderTextColor={theme.colors.foregroundMuted}
                     multiline
                     style={styles.multilineInput}
                   />
                   {capture.onlyLinkedToAgent ? (
                     <Text style={styles.metaText}>
-                      当前对话关联了多个任务，请选择要追加的目标卡片：
+                      {t("multiLinkedHint")}
                     </Text>
                   ) : null}
                   {mountCandidates.length === 0 ? (
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: styles.fontSm }}>
-                      没有可挂载的任务。
+                      {t("noMountCandidates")}
                     </Text>
                   ) : (
                     <>
@@ -1423,8 +1588,8 @@ export function TodoPanel({
                               </Text>
                               <Text style={styles.metaText}>
                                 rev {todo.revision}
-                                {alreadyLinked ? " · 已关联（将追加说明）" : ""}
-                                {selected ? " · 已选中" : ""}
+                                {alreadyLinked ? t("alreadyLinked") : ""}
+                                {selected ? t("selected") : ""}
                               </Text>
                             </View>
                           </Pressable>
@@ -1449,12 +1614,12 @@ export function TodoPanel({
                       >
                         <Text style={styles.primaryBtnText}>
                           {captureBusy
-                            ? "挂载中..."
+                            ? t("linking")
                             : selectedMountTodo &&
                                 capture.agentId &&
                                 selectedMountTodo.anchors.some((a) => a.agentId === capture.agentId)
-                              ? "确认追加说明"
-                              : "确认挂载"}
+                              ? t("confirmAppend")
+                              : t("confirmMount")}
                         </Text>
                       </Pressable>
                     </>
