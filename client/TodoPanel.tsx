@@ -1233,7 +1233,7 @@ export function TodoPanel({
       <View style={styles.header}>
         <View style={styles.row}>
           <Text numberOfLines={1} style={styles.title}>
-            {scope === "project" ? projectInfo?.projectName || workspaceName || "项目待办" : "全部项目待办"}
+            {scope === "project" ? projectInfo?.projectName || workspaceName || "TodoFlow" : "全部项目 · TodoFlow"}
           </Text>
           <Pressable
             accessibilityRole="button"

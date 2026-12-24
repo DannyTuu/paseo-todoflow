@@ -325,8 +325,8 @@ export function TodosComposerPill({ openPopover }: PluginComposerPillItemProps) 
   return (
     <ComposerPill
       icon="ListTodo"
-      label="待办"
-      title="快速创建或关联项目待办"
+      label="TodoFlow"
+      title="快速创建或关联 TodoFlow 任务"
       onPress={() => openPopover(TodosPillPopover)}
     />
   );

@@ -99,7 +99,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
   });
   const initPromise = store.init().then(
     (health) => {
-      console.log("[paseo-project-todos] store initialized", {
+      console.log("[todoflow] store initialized", {
         status: health.status,
         dataDir: health.dataDir,
         ...(health.backupPath ? { backupPath: health.backupPath } : {}),
@@ -108,7 +108,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       return health;
     },
     (error: unknown) => {
-      console.error("[paseo-project-todos] store initialization error", error);
+      console.error("[todoflow] store initialization error", error);
       return store.getHealth();
     },
   );
@@ -126,7 +126,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       latestSettings = state;
     })
     .catch((err: unknown) => {
-      console.error("[paseo-project-todos] settings.read failed", err);
+      console.error("[todoflow] settings.read failed", err);
     });
 
   async function getFreshSettings(): Promise<PluginSettingsState<SettingsSchema> | null> {
@@ -135,7 +135,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       if (!disposed) latestSettings = state;
       return state;
     } catch (err) {
-      console.error("[paseo-project-todos] settings.read failed", {
+      console.error("[todoflow] settings.read failed", {
         error: err instanceof Error ? err.message : String(err),
       });
       return null;
@@ -166,7 +166,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         ...(head.tailSeq !== undefined ? { syncedSeq: head.tailSeq } : {}),
       };
     } catch (err) {
-      console.error("[paseo-project-todos] initial baseline read failed", {
+      console.error("[todoflow] initial baseline read failed", {
         agentId,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -245,7 +245,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
           try {
             head = await readTimelineHead(paseo, agentId);
           } catch (err) {
-            console.error("[paseo-project-todos] timeline head reconcile failed", {
+            console.error("[todoflow] timeline head reconcile failed", {
               agentId,
               error: err instanceof Error ? err.message : String(err),
             });
@@ -307,7 +307,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
           if (agentUpdates.length > 0 && !disposed) {
             const result = await store.updateAnchorActivity(agentUpdates);
             if (!result.ok) {
-              console.error("[paseo-project-todos] updateAnchorActivity failed", result.message);
+              console.error("[todoflow] updateAnchorActivity failed", result.message);
               return latestRevForAgent;
             }
             latestRevForAgent = result.storeRevision;
@@ -745,7 +745,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
 
       if (disposed) return;
       if (!lockedSpec) {
-        console.error("[paseo-project-todos] auto-sync skipped: unable to lock target root", {
+        console.error("[todoflow] auto-sync skipped: unable to lock target root", {
           projectKey,
           targetPath: normalizedTarget,
         });
@@ -776,7 +776,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
           markdownTarget: spec.markdownTarget,
           markdownPath: spec.markdownPath,
         }).catch((err: unknown) => {
-          console.error("[paseo-project-todos] debounced auto-sync failed", {
+          console.error("[todoflow] debounced auto-sync failed", {
             projectKey,
             targetPath: normalizedTarget,
             error: err instanceof Error ? err.message : String(err),
@@ -818,7 +818,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         : event;
       void context.push(filtered).catch((err: unknown) => {
         if (!closed && !context.signal.aborted) {
-          console.error("[paseo-project-todos] todos.watch push failed", err);
+          console.error("[todoflow] todos.watch push failed", err);
         }
       });
     };
@@ -850,7 +850,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       void reconcileAgentAnchors(context.paseo, unfinishedAgentIds, {
         minIntervalMs: DEFAULT_RECONCILE_MIN_INTERVAL_MS,
       }).catch((err: unknown) => {
-        console.error("[paseo-project-todos] watch reconnect reconcile failed", err);
+        console.error("[todoflow] watch reconnect reconcile failed", err);
       });
     }
 
@@ -1529,7 +1529,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         outcomeKind: outcome.kind,
       });
     } catch (err) {
-      console.error("[paseo-project-todos] agent.turn.after hook failed", {
+      console.error("[todoflow] agent.turn.after hook failed", {
         agentId: agent.id,
         error: err instanceof Error ? err.message : String(err),
       });

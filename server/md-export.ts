@@ -13,10 +13,10 @@ import {
   type ProjectIdentity,
 } from "./paths";
 
-export const CONTROL_START_LINE = "<!-- PASEO-PROJECT-TODOS:START v1 -->";
-export const CONTROL_END_LINE = "<!-- PASEO-PROJECT-TODOS:END -->";
+export const CONTROL_START_LINE = "<!-- TODOFLOW:START v1 -->";
+export const CONTROL_END_LINE = "<!-- TODOFLOW:END -->";
 const DEFAULT_HEADER =
-  "# Project To-Do List\n\n> 说明：受控区块之外的手写笔记不会被插件覆盖；受控区块内部由 `paseo-project-todos` 单向维护。\n";
+  "# TodoFlow\n\n> 说明：受控区块之外的手写笔记不会被插件覆盖；受控区块内部由 `todoflow` 单向维护。\n";
 
 const STATUS_LABELS: Record<ProjectTodo["status"], string> = {
   todo: "待开始",
@@ -25,9 +25,9 @@ const STATUS_LABELS: Record<ProjectTodo["status"], string> = {
   done: "已完成",
 };
 
-const CONTROL_MARKER_TOKEN_RE = /PASEO-PROJECT-TODOS:(START|END)/gi;
-const START_LINE_RE = /^<!--\s*PASEO-PROJECT-TODOS:START(?:\s+(v\d+))?\s*-->$/;
-const END_LINE_RE = /^<!--\s*PASEO-PROJECT-TODOS:END\s*-->$/;
+const CONTROL_MARKER_TOKEN_RE = /TODOFLOW:(START|END)/gi;
+const START_LINE_RE = /^<!--\s*TODOFLOW:START(?:\s+(v\d+))?\s*-->$/;
+const END_LINE_RE = /^<!--\s*TODOFLOW:END\s*-->$/;
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 // Per-target-path serialization lock to prevent overlapping writes to the same markdown file.
@@ -54,7 +54,7 @@ function sha256Hex(data: Buffer | string): string {
 }
 
 function neutralizeControlMarkers(text: string): string {
-  return text.replace(CONTROL_MARKER_TOKEN_RE, "PASEO-PROJECT-TODOS\u200B:$1");
+  return text.replace(CONTROL_MARKER_TOKEN_RE, "TODOFLOW\u200B:$1");
 }
 
 function flattenSingleLine(text: string): string {
@@ -296,7 +296,7 @@ export function analyzeExistingDocument(text: string): DocumentAnalysis {
     return {
       status: "invalid_markers",
       eol,
-      reason: "Found malformed, duplicate, nested, unpaired, or reversed PASEO-PROJECT-TODOS markers.",
+      reason: "Found malformed, duplicate, nested, unpaired, or reversed TODOFLOW markers.",
     };
   }
 
@@ -663,7 +663,7 @@ export async function exportProjectMarkdown(
               expectedFileSha256: initialSha256,
               desiredSetHash,
               message:
-                "Target file already contains PASEO-PROJECT-TODOS markers not yet recorded by this plugin. Confirm takeover to replace the controlled block.",
+                "Target file already contains TODOFLOW markers not yet recorded by this plugin. Confirm takeover to replace the controlled block.",
             };
           }
         }

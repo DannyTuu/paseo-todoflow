@@ -1036,7 +1036,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
           {knownProjects.length === 0 ? (
             <SettingsRow
               label="暂无已识别项目"
-              hint="打开任意工作区的 Project Todos 面板或创建任务后，此处会显示可配置的项目。"
+              hint="打开任意工作区的 TodoFlow 面板或创建任务后，此处会显示可配置的项目。"
             />
           ) : (
             <View style={{ padding: 12, gap: 8 }}>
@@ -1135,7 +1135,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsRow
             label="存储目录"
-            hint={watch.event?.health.dataDir || "<PASEO_HOME>/plugin-data/paseo-project-todos"}
+            hint={watch.event?.health.dataDir || "<PASEO_HOME>/plugin-data/todoflow"}
           />
           <SettingsRow
             label="本地任务总数"
@@ -1217,7 +1217,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
               </View>
             )}
             <Text style={styles.noteText}>
-              卸载清理指引：移除插件后，{watch.event?.health.dataDir || "<PASEO_HOME>/plugin-data/paseo-project-todos"} 目录及其中的 todos.json、secrets.json 与 .bak 备份可能保留；如需彻底清空本地插件数据，请手动删除该目录（不会影响各项目目录内已导出的 todolist.md）。
+              卸载清理指引：移除插件后，{watch.event?.health.dataDir || "<PASEO_HOME>/plugin-data/todoflow"} 目录及其中的 todos.json、secrets.json 与 .bak 备份可能保留；如需彻底清空本地插件数据，请手动删除该目录（不会影响各项目目录内已导出的 todolist.md）。
             </Text>
           </View>
         </SettingsCard>

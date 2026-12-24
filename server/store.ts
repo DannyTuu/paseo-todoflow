@@ -489,7 +489,7 @@ export class TodoStore {
       try {
         listener(event);
       } catch (err) {
-        console.error("[paseo-project-todos] watch listener threw:", err);
+        console.error("[todoflow] watch listener threw:", err);
       }
     }
   }

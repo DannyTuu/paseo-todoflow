@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-export const PLUGIN_ID = "paseo-project-todos";
+export const PLUGIN_ID = "todoflow";
 const GIT_TIMEOUT_MS = 5000;
 const GIT_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;

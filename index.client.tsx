@@ -74,7 +74,7 @@ export default function contribute(client: PluginClientContext) {
 
   const stopPanel = client.addWorkspacePanel({
     id: PANEL_ID,
-    title: "Project Todos",
+    title: "TodoFlow",
     icon: "ListTodo",
     locations: ["explorer"],
     params: todoPanelParamsSchema,
@@ -83,7 +83,7 @@ export default function contribute(client: PluginClientContext) {
 
   const stopPill = client.addComposerPillItem({
     id: "todos-pill",
-    title: "Project Todos",
+    title: "TodoFlow",
     Component: TodosComposerPill,
   });
 
@@ -212,10 +212,10 @@ export default function contribute(client: PluginClientContext) {
 
   const stopCommand = client.addCommandCenterItem({
     id: "open-todos",
-    title: "打开项目待办",
+    title: "打开 TodoFlow",
     icon: "ListTodo",
     context: "workspace",
-    keywords: ["todo", "todos", "task", "待办"],
+    keywords: ["todoflow", "todo", "todos", "task", "待办"],
     onSelect({ workspaceLayout }) {
       workspaceLayout.open({ panelId: PANEL_ID }, { placement: { type: "explorer" } });
     },
@@ -223,7 +223,7 @@ export default function contribute(client: PluginClientContext) {
 
   const stopSettings = client.addSettingsScreen({
     id: "settings",
-    title: "Project Todos",
+    title: "TodoFlow",
     icon: "ListTodo",
     Component: SettingsScreen,
   });
