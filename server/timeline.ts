@@ -63,6 +63,8 @@ export interface CollectIncrementalTurnsOptions {
   maxPages?: number;
   syncedEpoch?: string;
   syncedSeq?: number;
+  /** Optional incremental upper boundary: do not include or advance past entries after this completed turn. */
+  stopAfterTurnId?: string;
 }
 
 export type CollectIncrementalTurnsResult =
@@ -312,6 +314,17 @@ export function evaluateAnchorTimelineState(
   }
 
   if (snapshot.tailSeq !== undefined && snapshot.tailSeq > anchor.syncedSeq) {
+    const tailCoversGap =
+      !snapshot.hasOlder ||
+      (snapshot.firstSeq !== undefined && snapshot.firstSeq <= anchor.syncedSeq + 1);
+    const hasNewReadableInTail =
+      snapshot.latestReadableSeq !== undefined && snapshot.latestReadableSeq > anchor.syncedSeq;
+    if (tailCoversGap && !hasNewReadableInTail) {
+      return {
+        hasUnsyncedActivity: false,
+        needsResync: false,
+      };
+    }
     return {
       hasUnsyncedActivity: true,
       needsResync: false,
@@ -570,6 +583,7 @@ export async function collectIncrementalTurns(
       limit: pageSize,
       wholeTurns: true,
     });
+    const firstPageSnap = snapshotFromTimelinePayload(firstPage);
     const capturedEpoch = firstPage.epoch;
     if (firstPage.gap || firstPage.reset || firstPage.staleCursor) {
       return {
@@ -695,12 +709,17 @@ export async function collectIncrementalTurns(
     }
 
     const selected = selectedReversed.reverse();
+    const latestSelectedSeqEnd = selected[selected.length - 1].seqEnd;
+    const capturedUpToSeq =
+      firstPageSnap.tailSeq !== undefined
+        ? Math.max(latestSelectedSeqEnd, firstPageSnap.tailSeq)
+        : latestSelectedSeqEnd;
     return {
       status: "ok",
       mode: "initial",
       capturedEpoch,
       capturedFromSeq: selected[0].seqStart,
-      capturedUpToSeq: selected[selected.length - 1].seqEnd,
+      capturedUpToSeq,
       turns: selected,
       totalChars,
       remainingTurnCount: 0,
@@ -744,6 +763,13 @@ export async function collectIncrementalTurns(
 
   const collectedEntries: TimelineEntryPayload[] = [];
   let morePagesUnread = false;
+  let maxObservedSeq: number | undefined;
+  const recordObservedTail = (page: FetchAgentTimelinePayload) => {
+    const snap = snapshotFromTimelinePayload(page);
+    if (snap.tailSeq !== undefined && (maxObservedSeq === undefined || snap.tailSeq > maxObservedSeq)) {
+      maxObservedSeq = snap.tailSeq;
+    }
+  };
 
   if (syncedSeq === undefined) {
     // Baseline epoch was created while session was empty; pull back from tail to avoid skipping seq 0.
@@ -756,6 +782,7 @@ export async function collectIncrementalTurns(
     if (pageError) {
       return { status: "needs_resync", reason: pageError, head: snapshotFromTimelinePayload(firstPage) };
     }
+    recordObservedTail(firstPage);
     collectedEntries.push(...firstPage.entries);
     let hasOlder = firstPage.hasOlder;
     let cursor = firstPage.startCursor;
@@ -773,6 +800,7 @@ export async function collectIncrementalTurns(
       if (err) {
         return { status: "needs_resync", reason: err, head: snapshotFromTimelinePayload(page) };
       }
+      recordObservedTail(page);
       collectedEntries.push(...page.entries);
       hasOlder = page.hasOlder;
       cursor = page.startCursor;
@@ -801,6 +829,7 @@ export async function collectIncrementalTurns(
         return { status: "needs_resync", reason: err, head: snapshotFromTimelinePayload(page) };
       }
 
+      recordObservedTail(page);
       collectedEntries.push(...page.entries);
       hasNewer = page.hasNewer;
 
@@ -840,17 +869,63 @@ export async function collectIncrementalTurns(
     }
   }
 
-  const eligibleEntries =
+  let eligibleEntries =
     syncedSeq === undefined
       ? collectedEntries
       : collectedEntries.filter((entry) => getEntrySeqBounds(entry).seqEnd > syncedSeq);
 
+  let effectiveMaxObservedSeq = maxObservedSeq;
+  const rawMorePagesUnread = morePagesUnread;
+  let hasEntriesAfterCutoff = false;
+  let cutoffSeq: number | undefined;
+  if (options.stopAfterTurnId) {
+    for (const entry of eligibleEntries) {
+      if (entry.turnId === options.stopAfterTurnId) {
+        const end = getEntrySeqBounds(entry).seqEnd;
+        if (cutoffSeq === undefined || end > cutoffSeq) {
+          cutoffSeq = end;
+        }
+      }
+    }
+    if (cutoffSeq === undefined) {
+      // Boundary turn cannot be located in the fetched window; do not advance cursor or clear red dot.
+      return {
+        status: "ok",
+        mode: "incremental",
+        capturedEpoch: syncedEpoch,
+        turns: [],
+        totalChars: 0,
+        remainingTurnCount: 0,
+        hasMorePages: true,
+        truncatedOlderHistory: false,
+        oversizedFirstTurn: false,
+        fullyConsumed: false,
+      };
+    }
+    hasEntriesAfterCutoff =
+      eligibleEntries.some((entry) => getEntrySeqBounds(entry).seqEnd > cutoffSeq!) ||
+      (maxObservedSeq !== undefined && maxObservedSeq > cutoffSeq);
+    eligibleEntries = eligibleEntries.filter((entry) => getEntrySeqBounds(entry).seqEnd <= cutoffSeq!);
+    effectiveMaxObservedSeq =
+      maxObservedSeq !== undefined ? Math.min(maxObservedSeq, cutoffSeq) : cutoffSeq;
+    if (hasEntriesAfterCutoff) {
+      morePagesUnread = true;
+    }
+  }
+
   const allTurns = groupEntriesIntoTurns(eligibleEntries);
   if (allTurns.length === 0) {
+    const noiseOnlyUpToSeq =
+      !morePagesUnread &&
+      effectiveMaxObservedSeq !== undefined &&
+      (syncedSeq === undefined || effectiveMaxObservedSeq > syncedSeq)
+        ? effectiveMaxObservedSeq
+        : undefined;
     return {
       status: "ok",
       mode: "incremental",
       capturedEpoch: syncedEpoch,
+      ...(noiseOnlyUpToSeq !== undefined ? { capturedUpToSeq: noiseOnlyUpToSeq } : {}),
       turns: [],
       totalChars: 0,
       remainingTurnCount: 0,
@@ -862,9 +937,11 @@ export async function collectIncrementalTurns(
   }
 
   // In `after` mode with unread newer pages, the trailing turn may still be split across pages.
+  // When truncated at a confirmed completed stopAfterTurnId, that boundary turn is already closed.
   const trailingTurnUnclosed =
+    cutoffSeq === undefined &&
     syncedSeq !== undefined &&
-    isTrailingTurnPotentiallyOpen(eligibleEntries, allTurns[allTurns.length - 1], morePagesUnread);
+    isTrailingTurnPotentiallyOpen(eligibleEntries, allTurns[allTurns.length - 1], rawMorePagesUnread);
 
   // P1-02 / T07: If the very first queued turn alone exceeds charBudget (or spans beyond maxPages without closing),
   // return it truncated with an explicit skip exit ONLY when its true end seq is confirmed.
@@ -909,18 +986,26 @@ export async function collectIncrementalTurns(
   }
 
   const remainingTurnCount = allTurns.length - selected.length;
+  const fullyConsumed = remainingTurnCount === 0 && !morePagesUnread && !hasEntriesAfterCutoff;
+  const latestSelectedSeqEnd = selected[selected.length - 1].seqEnd;
+  const unclampedUpToSeq =
+    fullyConsumed && effectiveMaxObservedSeq !== undefined
+      ? Math.max(latestSelectedSeqEnd, effectiveMaxObservedSeq)
+      : latestSelectedSeqEnd;
+  const capturedUpToSeq =
+    cutoffSeq !== undefined ? Math.min(unclampedUpToSeq, cutoffSeq) : unclampedUpToSeq;
   return {
     status: "ok",
     mode: "incremental",
     capturedEpoch: syncedEpoch,
     capturedFromSeq: selected[0].seqStart,
-    capturedUpToSeq: selected[selected.length - 1].seqEnd,
+    capturedUpToSeq,
     turns: selected,
     totalChars,
     remainingTurnCount,
     hasMorePages: morePagesUnread,
     truncatedOlderHistory: false,
     oversizedFirstTurn: false,
-    fullyConsumed: remainingTurnCount === 0 && !morePagesUnread,
+    fullyConsumed,
   };
 }

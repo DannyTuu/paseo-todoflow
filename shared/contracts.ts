@@ -2,15 +2,12 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
   aiNewModelOutputSchema,
+  aiStepItemSchema,
   aiSyncModelOutputSchema,
   contextLevelSchema,
   llmProtocolSchema,
-  markdownTargetSchema,
   planStepSchema,
-  projectExportStateSchema,
   projectTodoSchema,
-  todoLifecycleSchema,
-  todoStatusSchema,
 } from "./schema";
 
 export const storeHealthStatusSchema = z.enum([
@@ -32,7 +29,6 @@ export const todosWatchEventSchema = z.object({
   type: z.enum(["snapshot", "update"]),
   storeRevision: z.number().int().nonnegative(),
   todos: z.array(projectTodoSchema),
-  projectExports: z.record(z.string(), projectExportStateSchema),
   health: storeHealthSchema,
   emittedAt: z.string(),
 });
@@ -47,20 +43,6 @@ export const mutationErrorCodeSchema = z.enum([
   "invalid_draft",
   "range_invalidated",
   "not_implemented",
-]);
-
-export const markdownExportErrorCodeSchema = z.enum([
-  "takeover_required",
-  "invalid_path",
-  "bare_main_repo_disallowed",
-  "unclosed_fence",
-  "invalid_markers",
-  "invalid_encoding",
-  "concurrent_edit",
-  "symlink_rejected",
-  "unconfirmed_project",
-  "readonly",
-  "io_error",
 ]);
 
 export const aiErrorCodeSchema = z.enum([
@@ -98,28 +80,6 @@ export const aiErrorCodeSchema = z.enum([
   "network_error",
 ]);
 
-export const markdownExportResultSchema = z.discriminatedUnion("ok", [
-  z.object({
-    ok: z.literal(true),
-    projectKey: z.string(),
-    targetPath: z.string(),
-    action: z.enum(["created", "appended", "updated", "cleared"]),
-    fileSha256: z.string(),
-    storeRevision: z.number().int().nonnegative(),
-    exportState: projectExportStateSchema,
-  }),
-  z.object({
-    ok: z.literal(false),
-    code: markdownExportErrorCodeSchema,
-    projectKey: z.string(),
-    targetPath: z.string().optional(),
-    expectedFileSha256: z.string().optional(),
-    message: z.string(),
-    storeRevision: z.number().int().nonnegative().optional(),
-    exportState: projectExportStateSchema.optional(),
-  }),
-]);
-
 export const projectResolveOutputSchema = z.object({
   status: z.enum(["resolved", "non-git", "unconfirmed"]),
   isGitRepo: z.boolean(),
@@ -137,7 +97,6 @@ export const todosCreateOutputSchema = z.discriminatedUnion("ok", [
     ok: z.literal(true),
     todo: projectTodoSchema,
     storeRevision: z.number().int().nonnegative(),
-    exportResult: markdownExportResultSchema.optional(),
   }),
   z.object({
     ok: z.literal(false),
@@ -166,7 +125,6 @@ export const todosUpdateOutputSchema = z.discriminatedUnion("ok", [
     ok: z.literal(true),
     todo: projectTodoSchema,
     storeRevision: z.number().int().nonnegative(),
-    exportResults: z.array(markdownExportResultSchema).optional(),
   }),
   z.object({
     ok: z.literal(false),
@@ -198,7 +156,6 @@ export const todosDeleteOutputSchema = z.discriminatedUnion("ok", [
     ok: z.literal(true),
     deletedId: z.string(),
     storeRevision: z.number().int().nonnegative(),
-    exportResults: z.array(markdownExportResultSchema),
   }),
   z.object({
     ok: z.literal(false),
@@ -248,7 +205,6 @@ export const aiPreviewContextOutputSchema = z.discriminatedUnion("ok", [
     contextLevel: contextLevelSchema,
     historyScope: historyScopeSchema.optional(),
     l2Modules: z.array(z.string()).optional(),
-    includedPersistedTodoIds: z.array(z.string()),
     systemPrompt: z.string(),
     previewText: z.string(),
     capturedEpoch: z.string(),
@@ -323,7 +279,6 @@ export const aiSyncDiffOutputSchema = z.discriminatedUnion("ok", [
     truncatedOlderHistory: z.boolean(),
     currentTodo: z.object({
       title: z.string(),
-      status: todoStatusSchema,
       progressNote: z.string(),
       nextSteps: z.array(planStepSchema),
     }),
@@ -439,10 +394,8 @@ export const todosCreateRpc = defineRpc({
     workspaceId: z.string().optional(),
     cwd: z.string().optional(),
     title: z.string().min(1).max(200),
-    status: todoStatusSchema.optional(),
     progressNote: z.string().max(16000).optional(),
     nextSteps: z.array(planStepSchema).max(100).optional(),
-    lifecycle: todoLifecycleSchema.optional(),
     tags: z.array(z.string().min(1).max(40)).max(20).optional(),
     anchor: z
       .object({
@@ -474,7 +427,7 @@ export const todosLinkAgentRpc = defineRpc({
   output: todosLinkAgentOutputSchema,
 });
 
-// 严格排除服务端独占维护字段（anchor 游标、红点、needsResync、projectExports）。
+// 严格排除服务端独占维护字段（anchor 游标、红点、needsResync、archivedAt）。
 export const todosUpdateRpc = defineRpc({
   name: "todos.update",
   input: z
@@ -483,10 +436,8 @@ export const todosUpdateRpc = defineRpc({
       expectedRevision: z.number().int().nonnegative(),
       workspaceId: z.string().optional(),
       title: z.string().min(1).max(200).optional(),
-      status: todoStatusSchema.optional(),
       progressNote: z.string().max(16000).optional(),
       nextSteps: z.array(planStepSchema).max(100).optional(),
-      lifecycle: todoLifecycleSchema.optional(),
       tags: z.array(z.string().min(1).max(40)).max(20).optional(),
       removeAnchorAgentIds: z.array(z.string().min(1)).max(100).optional(),
     })
@@ -514,22 +465,6 @@ export const todosDeleteRpc = defineRpc({
     workspaceId: z.string().optional(),
   }),
   output: todosDeleteOutputSchema,
-});
-
-export const markdownExportRpc = defineRpc({
-  name: "markdown.export",
-  input: z.object({
-    projectKey: z.string(),
-    workspaceId: z.string().optional(),
-    workspaceRoot: z.string().optional(),
-    mainWorktreeRoot: z.string().nullable().optional(),
-    targetPath: z.string().optional(),
-    markdownTarget: markdownTargetSchema.optional(),
-    markdownPath: z.string().optional(),
-    confirmTakeover: z.boolean().optional(),
-    expectedFileSha256: z.string().optional(),
-  }),
-  output: markdownExportResultSchema,
 });
 
 export const aiPreviewContextRpc = defineRpc({
@@ -573,10 +508,10 @@ export const aiApplyDiffRpc = defineRpc({
     expectedSyncedEpoch: z.string().optional(),
     expectedSyncedSeq: z.number().int().nonnegative().optional(),
     acceptTitle: z.boolean().default(false),
-    acceptStatus: z.boolean().default(false),
     acceptProgressNote: z.boolean().default(false),
     acceptCompleteStepIds: z.array(z.string()).default([]),
-    acceptNewSteps: z.array(z.string()).default([]),
+    acceptRemoveStepIds: z.array(z.string()).default([]),
+    acceptNewSteps: z.array(aiStepItemSchema).default([]),
     skipOversizedTurn: z.boolean().default(false),
     deferCursorAdvance: z.boolean().default(false),
   }),
@@ -627,7 +562,6 @@ export const ALL_RPC_CONTRACTS = [
   todosUpdateRpc,
   todosMarkReadRpc,
   todosDeleteRpc,
-  markdownExportRpc,
   aiPreviewContextRpc,
   aiDraftNewRpc,
   aiSyncDiffRpc,
@@ -641,7 +575,6 @@ export const ALL_RPC_CONTRACTS = [
 export type StoreHealth = z.infer<typeof storeHealthSchema>;
 export type TodosWatchEvent = z.infer<typeof todosWatchEventSchema>;
 export type ProjectResolveOutput = z.infer<typeof projectResolveOutputSchema>;
-export type MarkdownExportResult = z.infer<typeof markdownExportResultSchema>;
 export type TodosCreateOutput = z.infer<typeof todosCreateOutputSchema>;
 export type TodosLinkAgentOutput = z.infer<typeof todosLinkAgentOutputSchema>;
 export type TodosUpdateOutput = z.infer<typeof todosUpdateOutputSchema>;

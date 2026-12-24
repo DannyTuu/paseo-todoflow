@@ -1,9 +1,6 @@
 import { z } from "zod";
 
-export const todoStatusSchema = z.enum(["todo", "in_progress", "blocked", "done"]);
-export const todoLifecycleSchema = z.enum(["ephemeral", "persisted"]);
 export const llmProtocolSchema = z.enum(["openai_compatible", "anthropic", "ollama"]);
-export const markdownTargetSchema = z.enum(["main_repo", "workspace_cwd"]);
 export const contextLevelSchema = z.enum(["L1", "L2"]);
 
 export const planStepSchema = z.object({
@@ -20,6 +17,7 @@ export const todoAnchorSchema = z.object({
   serverId: z.string().optional(),
   chatTitle: z.string().optional(),
   linkedAt: z.string(),
+  archivedAt: z.string().optional(),
   syncedEpoch: z.string().optional(),
   syncedSeq: z.number().int().nonnegative().optional(),
   hasUnsyncedActivity: z.boolean().default(false),
@@ -34,31 +32,18 @@ export const projectTodoSchema = z.object({
   projectKey: z.string(),
   projectName: z.string(),
   title: z.string().min(1).max(200),
-  status: todoStatusSchema.default("in_progress"),
   progressNote: z.string().max(16000).default(""),
   nextSteps: z.array(planStepSchema).max(100).default([]),
-  lifecycle: todoLifecycleSchema.default("ephemeral"),
   tags: z.array(z.string().min(1).max(40)).max(20).default([]),
   anchors: z.array(todoAnchorSchema).default([]),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 
-export const projectExportStateSchema = z.object({
-  projectKey: z.string(),
-  targetPath: z.string(),
-  pendingExport: z.boolean().default(false),
-  desiredSetHash: z.string().optional(),
-  lastExportedSetHash: z.string().optional(),
-  lastExportedAt: z.string().optional(),
-  lastError: z.string().optional(),
-});
-
 export const todoStoreFileSchema = z.object({
   schemaVersion: z.literal(1),
   storeRevision: z.number().int().nonnegative().default(0),
   todos: z.array(projectTodoSchema),
-  projectExports: z.record(z.string(), projectExportStateSchema).default({}),
 });
 
 export const MAX_INPUT_CHARS = 1_000_000;
@@ -77,55 +62,95 @@ export const llmProfileSchema = z.object({
   maxInputChars: z.number().int().min(2000).max(MAX_INPUT_CHARS).default(16000),
 });
 
-export const projectConfigSchema = z.object({
-  projectKey: z.string(),
-  markdownTarget: markdownTargetSchema.default("main_repo"),
-  markdownPath: z.string().default("todolist.md"),
-  autoSyncMarkdown: z.boolean().default(false),
-  preferredProfileId: z.string().optional(),
-});
+export const aiStepItemSchema = z.union([
+  z.object({ text: z.string().trim().min(1).max(300), done: z.boolean() }).strict(),
+  z.string().min(1).max(300),
+]);
 
 export const aiNewModelOutputSchema = z
   .object({
     title: z.string().min(1).max(200),
-    status: todoStatusSchema,
     progressNote: z.string().min(1).max(8000),
-    nextSteps: z.array(z.union([
-      z.object({ text: z.string().trim().min(1).max(300), done: z.boolean() }).strict(),
-      z.string().min(1).max(300),
-    ])).max(15),
+    nextSteps: z.array(aiStepItemSchema).max(15),
   })
   .strict();
 
 export const aiSyncModelOutputSchema = z
   .object({
     suggestedTitle: z.string().min(1).max(200).optional(),
-    suggestedStatus: todoStatusSchema.optional(),
     progressNote: z.string().min(1).max(8000),
     completeStepIds: z.array(z.string().min(1)).max(50).default([]),
-    newSteps: z.array(z.string().min(1).max(300)).max(15).default([]),
+    removeStepIds: z.array(z.string().min(1)).max(50).default([]),
+    newSteps: z.array(aiStepItemSchema).max(15).default([]),
   })
   .strict();
 
-export const pluginSettingsSchema = z.object({
-  oneClickSync: z.boolean().default(true),
-  llmProfiles: z.array(llmProfileSchema).default([]),
-  defaultProfileId: z.string().optional(),
-  projectConfigs: z.record(z.string(), projectConfigSchema).default({}),
-});
+export const MAX_OPEN_AI_STEPS = 3;
 
-export type TodoStatus = z.infer<typeof todoStatusSchema>;
-export type TodoLifecycle = z.infer<typeof todoLifecycleSchema>;
+export function trimAiNewStepsToOpenLimit(
+  currentSteps: readonly Pick<PlanStep, "id" | "done">[],
+  completeStepIds: readonly string[],
+  removeStepIds: readonly string[],
+  newSteps: readonly AiStepItem[],
+): AiStepItem[] {
+  const completeSet = new Set(completeStepIds);
+  const removeSet = new Set(removeStepIds);
+  const remainingOpen = currentSteps.filter(
+    (step) => !removeSet.has(step.id) && !completeSet.has(step.id) && !step.done,
+  ).length;
+  let openQuota = Math.max(0, MAX_OPEN_AI_STEPS - remainingOpen);
+  const result: AiStepItem[] = [];
+  for (const item of newSteps) {
+    const isDone = typeof item === "string" ? false : item.done;
+    if (isDone) {
+      result.push(item);
+    } else if (openQuota > 0) {
+      result.push(item);
+      openQuota -= 1;
+    }
+  }
+  return result;
+}
+
+export function migrateLegacySettingsInput(raw: unknown): unknown {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return raw;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.autoSyncOnTurn !== undefined) {
+    return raw;
+  }
+  const hasProfiles = Array.isArray(obj.llmProfiles) && obj.llmProfiles.length > 0;
+  const hasProjectConfigs =
+    obj.projectConfigs !== null &&
+    typeof obj.projectConfigs === "object" &&
+    !Array.isArray(obj.projectConfigs) &&
+    Object.keys(obj.projectConfigs as Record<string, unknown>).length > 0;
+  const hasExplicitOneClickOff = obj.oneClickSync === false;
+  if (hasProfiles || hasProjectConfigs || hasExplicitOneClickOff) {
+    return { ...obj, autoSyncOnTurn: false };
+  }
+  return raw;
+}
+
+export const pluginSettingsSchema = z.preprocess(
+  migrateLegacySettingsInput,
+  z.object({
+    autoSyncOnTurn: z.boolean().default(true),
+    oneClickSync: z.boolean().default(true),
+    llmProfiles: z.array(llmProfileSchema).default([]),
+    defaultProfileId: z.string().optional(),
+  }),
+);
+
 export type LlmProtocol = z.infer<typeof llmProtocolSchema>;
-export type MarkdownTarget = z.infer<typeof markdownTargetSchema>;
 export type ContextLevel = z.infer<typeof contextLevelSchema>;
 export type PlanStep = z.infer<typeof planStepSchema>;
 export type TodoAnchor = z.infer<typeof todoAnchorSchema>;
 export type ProjectTodo = z.infer<typeof projectTodoSchema>;
-export type ProjectExportState = z.infer<typeof projectExportStateSchema>;
 export type TodoStoreFile = z.infer<typeof todoStoreFileSchema>;
 export type LlmProfile = z.infer<typeof llmProfileSchema>;
-export type ProjectConfig = z.infer<typeof projectConfigSchema>;
+export type AiStepItem = z.infer<typeof aiStepItemSchema>;
 export type AiNewModelOutput = z.infer<typeof aiNewModelOutputSchema>;
 export type AiSyncModelOutput = z.infer<typeof aiSyncModelOutputSchema>;
 export type PluginSettings = z.infer<typeof pluginSettingsSchema>;

@@ -7,17 +7,15 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   todosDeleteRpc,
   todosLinkAgentRpc,
   todosMarkReadRpc,
   todosUpdateRpc,
-  type MarkdownExportResult,
 } from "../shared/contracts";
-import type { PlanStep, ProjectTodo, TodoAnchor, TodoLifecycle, TodoStatus } from "../shared/schema";
+import type { PlanStep, ProjectTodo, TodoAnchor } from "../shared/schema";
 import {
-  STATUS_OPTIONS,
   formatShortDate,
   makeStepId,
 } from "./watch-store";
@@ -87,9 +85,12 @@ export interface TodoCardEditorProps {
   theme: PluginWorkspacePanelProps["theme"];
   layout: PluginWorkspacePanelProps["layout"];
   navigation: PluginWorkspacePanelProps["navigation"];
+  syncingAgentId?: string | null;
   onClose: () => void;
-  onExportResult?: (results: MarkdownExportResult[]) => void;
-  onOpenAiSync?: (agentId: string, agentTitle?: string | null) => void;
+  onOpenAiSync?: (
+    agentId: string,
+    agentTitle?: string | null,
+  ) => Promise<{ ok: boolean; message: string; todo?: ProjectTodo } | void> | void;
 }
 
 export function TodoCardEditor({
@@ -102,8 +103,8 @@ export function TodoCardEditor({
   theme,
   layout,
   navigation,
+  syncingAgentId,
   onClose,
-  onExportResult,
   onOpenAiSync,
 }: TodoCardEditorProps) {
   const updateTodo = useRpc(todosUpdateRpc);
@@ -113,8 +114,6 @@ export function TodoCardEditor({
 
   const [baseRevision, setBaseRevision] = useState(todo.revision);
   const [title, setTitle] = useState(todo.title);
-  const [status, setStatus] = useState<TodoStatus>(todo.status);
-  const [lifecycle, setLifecycle] = useState<TodoLifecycle>(todo.lifecycle);
   const [tagsText, setTagsText] = useState(todo.tags.join(", "));
   const [progressNote, setProgressNote] = useState(todo.progressNote);
   const [nextSteps, setNextSteps] = useState<PlanStep[]>(todo.nextSteps);
@@ -131,6 +130,10 @@ export function TodoCardEditor({
   const workspaceAgentRefs = useAgents({
     where: (agent) => agent.workspaceId === workspaceId && !agent.background,
   });
+
+  const isSyncing = Boolean(syncingAgentId);
+  const locked = readOnly || isSyncing;
+  const actionLocked = locked || busy;
 
   const remoteChanged = todo.revision !== baseRevision;
   const canOpenAgent = typeof navigation?.openAgent === "function";
@@ -314,8 +317,6 @@ export function TodoCardEditor({
   function reloadFromLatest() {
     setBaseRevision(todo.revision);
     setTitle(todo.title);
-    setStatus(todo.status);
-    setLifecycle(todo.lifecycle);
     setTagsText(todo.tags.join(", "));
     setProgressNote(todo.progressNote);
     setNextSteps(todo.nextSteps);
@@ -398,8 +399,6 @@ export function TodoCardEditor({
         expectedRevision: baseRevision,
         workspaceId,
         title: trimmedTitle,
-        status,
-        lifecycle,
         tags: parsedTags,
         progressNote,
         nextSteps: cleanedSteps,
@@ -415,9 +414,6 @@ export function TodoCardEditor({
       setNextSteps(result.todo.nextSteps);
       setTagsText(result.todo.tags.join(", "));
       setStatusMsg(`已保存（rev ${result.todo.revision}）`);
-      if (result.exportResults && result.exportResults.length > 0) {
-        onExportResult?.(result.exportResults);
-      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -531,9 +527,6 @@ export function TodoCardEditor({
         setErrorMsg(result.message);
         return;
       }
-      if (result.exportResults.length > 0) {
-        onExportResult?.(result.exportResults);
-      }
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -556,8 +549,8 @@ export function TodoCardEditor({
         </Text>
         <Pressable
           accessibilityRole="button"
-          style={[styles.primaryBtn, { opacity: busy || readOnly ? 0.5 : 1 }]}
-          disabled={busy || readOnly}
+          style={[styles.primaryBtn, { opacity: actionLocked ? 0.5 : 1 }]}
+          disabled={actionLocked}
           onPress={() => void handleSave()}
         >
           <Text style={styles.primaryBtnText}>{busy ? "保存中..." : "保存"}</Text>
@@ -571,7 +564,12 @@ export function TodoCardEditor({
               ? `版本冲突：本地基线 rev ${baseRevision}，服务端当前为 rev ${conflictRev}。请刷新后重新编辑。`
               : `此任务已在其他位置更新（当前 rev ${todo.revision}，你正在编辑 rev ${baseRevision}）。`}
           </Text>
-          <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={reloadFromLatest}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={isSyncing}
+            style={[styles.secondaryBtn, { opacity: isSyncing ? 0.5 : 1 }]}
+            onPress={reloadFromLatest}
+          >
             <Text style={styles.secondaryBtnText}>刷新为最新版本</Text>
           </Pressable>
         </View>
@@ -591,56 +589,9 @@ export function TodoCardEditor({
           onChangeText={setTitle}
           placeholder="任务标题"
           placeholderTextColor={theme.colors.foregroundMuted}
-          editable={!readOnly}
+          editable={!locked}
           style={styles.input}
         />
-
-        <Text style={styles.label}>状态</Text>
-        <View style={styles.chipRow}>
-          {STATUS_OPTIONS.map((opt) => {
-            const active = status === opt.value;
-            return (
-              <Pressable
-                key={opt.value}
-                accessibilityRole="button"
-                disabled={readOnly}
-                style={[styles.chip, active ? styles.chipActive : null]}
-                onPress={() => setStatus(opt.value)}
-              >
-                <Text style={active ? styles.chipTextActive : styles.chipText}>{opt.label}</Text>
-              </Pressable>
-            );
-          })}
-        </View>
-
-        <Text style={styles.label}>持久化级别</Text>
-        <View style={styles.chipRow}>
-          <Pressable
-            accessibilityRole="button"
-            disabled={readOnly}
-            style={[styles.chip, lifecycle === "ephemeral" ? styles.chipActive : null]}
-            onPress={() => setLifecycle("ephemeral")}
-          >
-            <Text style={lifecycle === "ephemeral" ? styles.chipTextActive : styles.chipText}>
-              仅插件保存
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            disabled={readOnly}
-            style={[styles.chip, lifecycle === "persisted" ? styles.chipActive : null]}
-            onPress={() => setLifecycle("persisted")}
-          >
-            <Text style={lifecycle === "persisted" ? styles.chipTextActive : styles.chipText}>
-              已导出到项目
-            </Text>
-          </Pressable>
-        </View>
-        {lifecycle === "ephemeral" && todo.lifecycle === "persisted" ? (
-          <Text style={styles.warnText}>
-            取消沉淀保存后，重新导出时该条目将从受控区块移除。
-          </Text>
-        ) : null}
 
         <Text style={styles.label}>标签（逗号分隔）</Text>
         <TextInput
@@ -648,7 +599,7 @@ export function TodoCardEditor({
           onChangeText={setTagsText}
           placeholder="例如: export, bugfix"
           placeholderTextColor={theme.colors.foregroundMuted}
-          editable={!readOnly}
+          editable={!locked}
           style={styles.input}
         />
 
@@ -659,7 +610,7 @@ export function TodoCardEditor({
           placeholder="记录关键结论、定位参数与已踩坑点..."
           placeholderTextColor={theme.colors.foregroundMuted}
           multiline
-          editable={!readOnly}
+          editable={!locked}
           style={styles.multilineInput}
         />
       </View>
@@ -672,7 +623,7 @@ export function TodoCardEditor({
               <Pressable
                 accessibilityRole="checkbox"
                 accessibilityState={{ checked: step.done }}
-                disabled={readOnly}
+                disabled={locked}
                 onPress={() => toggleStep(step.id)}
                 style={{ padding: 4 }}
               >
@@ -685,7 +636,7 @@ export function TodoCardEditor({
               <TextInput
                 value={step.text}
                 onChangeText={(text) => updateStepText(step.id, text)}
-                editable={!readOnly}
+                editable={!locked}
                 multiline
                 style={{
                   flex: 1,
@@ -704,25 +655,25 @@ export function TodoCardEditor({
               <View style={styles.row}>
                 <Pressable
                   accessibilityRole="button"
-                  disabled={readOnly || index === 0}
+                  disabled={locked || index === 0}
                   onPress={() => moveStep(index, -1)}
-                  style={[styles.secondaryBtn, { opacity: index === 0 ? 0.4 : 1, paddingHorizontal: 8, paddingVertical: 4 }]}
+                  style={[styles.secondaryBtn, { opacity: locked || index === 0 ? 0.4 : 1, paddingHorizontal: 8, paddingVertical: 4 }]}
                 >
                   <Text style={styles.secondaryBtnText}>上移</Text>
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
-                  disabled={readOnly || index === nextSteps.length - 1}
+                  disabled={locked || index === nextSteps.length - 1}
                   onPress={() => moveStep(index, 1)}
-                  style={[styles.secondaryBtn, { opacity: index === nextSteps.length - 1 ? 0.4 : 1, paddingHorizontal: 8, paddingVertical: 4 }]}
+                  style={[styles.secondaryBtn, { opacity: locked || index === nextSteps.length - 1 ? 0.4 : 1, paddingHorizontal: 8, paddingVertical: 4 }]}
                 >
                   <Text style={styles.secondaryBtnText}>下移</Text>
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
-                  disabled={readOnly}
+                  disabled={locked}
                   onPress={() => removeStep(step.id)}
-                  style={[styles.dangerBtn, { paddingHorizontal: 8, paddingVertical: 4 }]}
+                  style={[styles.dangerBtn, { opacity: locked ? 0.4 : 1, paddingHorizontal: 8, paddingVertical: 4 }]}
                 >
                   <Text style={styles.dangerText}>删除</Text>
                 </Pressable>
@@ -737,14 +688,14 @@ export function TodoCardEditor({
             onChangeText={setNewStepText}
             placeholder="添加下一步计划..."
             placeholderTextColor={theme.colors.foregroundMuted}
-            editable={!readOnly}
+            editable={!locked}
             onSubmitEditing={addStep}
             style={[styles.input, { flex: 1, fontSize: styles.fontSm, paddingVertical: 6 }]}
           />
           <Pressable
             accessibilityRole="button"
-            disabled={readOnly}
-            style={styles.secondaryBtn}
+            disabled={locked}
+            style={[styles.secondaryBtn, { opacity: locked ? 0.5 : 1 }]}
             onPress={addStep}
           >
             <Text style={styles.secondaryBtnText}>添加</Text>
@@ -759,8 +710,8 @@ export function TodoCardEditor({
             {focusedAgentId && !linkedAgentIds.has(focusedAgentId) ? (
               <Pressable
                 accessibilityRole="button"
-                disabled={busy || readOnly}
-                style={styles.secondaryBtn}
+                disabled={actionLocked}
+                style={[styles.secondaryBtn, { opacity: actionLocked ? 0.5 : 1 }]}
                 onPress={() => void handleLinkAgent(focusedAgentId, focusedAgentTitle ?? undefined)}
               >
                 <Text style={styles.secondaryBtnText}>关联当前对话</Text>
@@ -768,8 +719,8 @@ export function TodoCardEditor({
             ) : null}
             <Pressable
               accessibilityRole="button"
-              disabled={busy || readOnly}
-              style={styles.secondaryBtn}
+              disabled={actionLocked}
+              style={[styles.secondaryBtn, { opacity: actionLocked ? 0.5 : 1 }]}
               onPress={() => setShowAgentPicker((prev) => !prev)}
             >
               <Text style={styles.secondaryBtnText}>{showAgentPicker ? "收起选择" : "选择会话"}</Text>
@@ -783,6 +734,7 @@ export function TodoCardEditor({
           </Text>
         ) : (
           todo.anchors.map((anchor) => {
+            const isArchived = Boolean(anchor.archivedAt);
             const isMarking = markingAgentId === anchor.agentId;
             const baselineText =
               anchor.syncedSeq !== undefined
@@ -790,11 +742,13 @@ export function TodoCardEditor({
                 : anchor.syncedEpoch
                   ? "基线已建立（空会话）"
                   : "未建立基线";
-            const dotColor = anchor.needsResync
-              ? theme.colors.statusWarning
-              : anchor.hasUnsyncedActivity
-                ? theme.colors.statusDanger
-                : null;
+            const dotColor = isArchived
+              ? null
+              : anchor.needsResync
+                ? theme.colors.statusWarning
+                : anchor.hasUnsyncedActivity
+                  ? theme.colors.statusDanger
+                  : null;
             return (
               <View
                 key={anchor.agentId}
@@ -803,12 +757,15 @@ export function TodoCardEditor({
                   padding: 8,
                   borderRadius: 6,
                   borderWidth: 1,
-                  borderColor: anchor.needsResync
-                    ? theme.colors.statusWarning
-                    : anchor.hasUnsyncedActivity
-                      ? theme.colors.statusDanger
-                      : theme.colors.border,
+                  borderColor: isArchived
+                    ? theme.colors.border
+                    : anchor.needsResync
+                      ? theme.colors.statusWarning
+                      : anchor.hasUnsyncedActivity
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
                   backgroundColor: theme.colors.surface0,
+                  opacity: isArchived ? 0.8 : 1,
                 }}
               >
                 <View
@@ -847,58 +804,111 @@ export function TodoCardEditor({
                         numberOfLines={1}
                         style={{
                           flex: 1,
-                          color: canOpenAgent ? theme.colors.accent : theme.colors.foreground,
+                          color: isArchived
+                            ? theme.colors.foregroundMuted
+                            : canOpenAgent
+                              ? theme.colors.accent
+                              : theme.colors.foreground,
                           fontSize: styles.fontSm,
                           fontWeight: "500",
                         }}
                       >
                         {anchor.chatTitle || anchor.agentId}
                       </Text>
+                      {isArchived ? (
+                        <View
+                          style={{
+                            paddingHorizontal: 6,
+                            paddingVertical: 1,
+                            borderRadius: 4,
+                            backgroundColor: theme.colors.surface2,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: Math.max(10, styles.fontSm - 2),
+                            }}
+                          >
+                            已归档
+                          </Text>
+                        </View>
+                      ) : null}
                     </View>
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, styles.fontSm - 1) }}>
-                      {baselineText} · {formatShortDate(anchor.linkedAt)}
+                      {isArchived
+                        ? `已归档 · ${formatShortDate(anchor.archivedAt!)}`
+                        : `${baselineText} · ${formatShortDate(anchor.linkedAt)}`}
                       {anchor.note ? ` · ${anchor.note}` : ""}
                     </Text>
                   </Pressable>
                   <View style={styles.row}>
-                    {onOpenAiSync && !anchor.needsResync ? (
+                    {!isArchived && onOpenAiSync && !anchor.needsResync ? (() => {
+                      const isSyncingThis = syncingAgentId === anchor.agentId;
+                      const isAnySyncing = Boolean(syncingAgentId);
+                      return (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={readOnly || busy || isAnySyncing}
+                          style={[
+                            styles.secondaryBtn,
+                            styles.row,
+                            {
+                              gap: 4,
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              opacity: readOnly || busy || (isAnySyncing && !isSyncingThis) ? 0.5 : 1,
+                            },
+                          ]}
+                          onPress={() => {
+                            if (remoteChanged || title.trim() !== todo.title ||
+                              tagsText !== todo.tags.join(", ") ||
+                              progressNote !== todo.progressNote || newStepText.trim() ||
+                              JSON.stringify(nextSteps) !== JSON.stringify(todo.nextSteps)) {
+                              setErrorMsg("请先保存编辑内容或刷新为最新版本，再同步进度。");
+                              return;
+                            }
+                            setErrorMsg(null);
+                            setStatusMsg(null);
+                            void Promise.resolve(onOpenAiSync(anchor.agentId, anchor.chatTitle ?? null)).then((res) => {
+                              if (!res) return;
+                              if (!res.ok) {
+                                setErrorMsg(res.message);
+                                return;
+                              }
+                              if (res.todo) {
+                                setBaseRevision(res.todo.revision);
+                                setTitle(res.todo.title);
+                                setTagsText(res.todo.tags.join(", "));
+                                setProgressNote(res.todo.progressNote);
+                                setNextSteps(res.todo.nextSteps);
+                                setConflictRev(null);
+                              }
+                              setStatusMsg(res.message);
+                            });
+                          }}
+                        >
+                          {isSyncingThis ? (
+                            <ActivityIndicator size="small" color={theme.colors.accent} />
+                          ) : null}
+                          <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+                            {isSyncingThis ? "同步中" : "AI 同步进度"}
+                          </Text>
+                        </Pressable>
+                      );
+                    })() : null}
+                    {!isArchived && (anchor.needsResync || anchor.hasUnsyncedActivity) ? (
                       <Pressable
                         accessibilityRole="button"
-                        disabled={readOnly || busy}
+                        disabled={locked || isMarking}
                         style={[
                           styles.secondaryBtn,
                           {
                             paddingHorizontal: 8,
                             paddingVertical: 4,
-                            opacity: readOnly ? 0.5 : 1,
-                          },
-                        ]}
-                        onPress={() => {
-                          if (remoteChanged || title.trim() !== todo.title || status !== todo.status ||
-                            lifecycle !== todo.lifecycle || tagsText !== todo.tags.join(", ") ||
-                            progressNote !== todo.progressNote || newStepText.trim() ||
-                            JSON.stringify(nextSteps) !== JSON.stringify(todo.nextSteps)) {
-                            setErrorMsg("请先保存编辑内容或刷新为最新版本，再同步进度。");
-                            return;
-                          }
-                          onOpenAiSync(anchor.agentId, anchor.chatTitle ?? null);
-                        }}
-                      >
-                        <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
-                          AI 同步进度
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                    {anchor.needsResync || anchor.hasUnsyncedActivity ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={readOnly || isMarking}
-                        style={[
-                          styles.secondaryBtn,
-                          {
-                            paddingHorizontal: 8,
-                            paddingVertical: 4,
-                            opacity: readOnly || isMarking ? 0.5 : 1,
+                            opacity: locked || isMarking ? 0.5 : 1,
                           },
                         ]}
                         onPress={() => void handleMarkAnchorRead(anchor)}
@@ -910,17 +920,17 @@ export function TodoCardEditor({
                     ) : null}
                     <Pressable
                       accessibilityRole="button"
-                      disabled={busy || readOnly}
-                      style={[styles.dangerBtn, { paddingHorizontal: 8, paddingVertical: 4 }]}
+                      disabled={actionLocked}
+                      style={[styles.dangerBtn, { opacity: actionLocked ? 0.5 : 1, paddingHorizontal: 8, paddingVertical: 4 }]}
                       onPress={() => void handleUnlinkAgent(anchor.agentId)}
                     >
                       <Text style={styles.dangerText}>解绑</Text>
                     </Pressable>
                   </View>
                 </View>
-                {anchor.needsResync ? (
+                {!isArchived && anchor.needsResync ? (
                   <Text style={styles.warnText}>历史已回退/重置 · 需重校基线</Text>
-                ) : anchor.hasUnsyncedActivity ? (
+                ) : !isArchived && anchor.hasUnsyncedActivity ? (
                   <Text style={{ color: theme.colors.statusDanger, fontSize: Math.max(10, styles.fontSm - 1) }}>
                     有新对话进展待同步/已阅
                   </Text>
@@ -943,7 +953,7 @@ export function TodoCardEditor({
                   key={agentRef.id}
                   agentRef={agentRef}
                   alreadyLinked={linkedAgentIds.has(agentRef.id)}
-                  disabled={busy || readOnly}
+                  disabled={actionLocked}
                   theme={theme}
                   onSelect={(id, agentTitle) => void handleLinkAgent(id, agentTitle)}
                 />
@@ -959,8 +969,8 @@ export function TodoCardEditor({
           {!confirmDelete ? (
             <Pressable
               accessibilityRole="button"
-              disabled={busy || readOnly}
-              style={styles.dangerBtn}
+              disabled={actionLocked}
+              style={[styles.dangerBtn, { opacity: actionLocked ? 0.5 : 1 }]}
               onPress={() => setConfirmDelete(true)}
             >
               <Text style={styles.dangerText}>删除任务</Text>
@@ -969,15 +979,16 @@ export function TodoCardEditor({
             <View style={styles.row}>
               <Pressable
                 accessibilityRole="button"
-                style={styles.secondaryBtn}
+                disabled={isSyncing}
+                style={[styles.secondaryBtn, { opacity: isSyncing ? 0.5 : 1 }]}
                 onPress={() => setConfirmDelete(false)}
               >
                 <Text style={styles.secondaryBtnText}>取消</Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                disabled={busy || readOnly}
-                style={[styles.dangerBtn, { backgroundColor: theme.colors.statusDanger }]}
+                disabled={actionLocked}
+                style={[styles.dangerBtn, { backgroundColor: theme.colors.statusDanger, opacity: actionLocked ? 0.5 : 1 }]}
                 onPress={() => void handleDelete()}
               >
                 <Text style={{ color: theme.colors.accentForeground, fontSize: styles.fontSm, fontWeight: "600" }}>
@@ -987,11 +998,6 @@ export function TodoCardEditor({
             </View>
           )}
         </View>
-        {confirmDelete && todo.lifecycle === "persisted" ? (
-          <Text style={styles.warnText}>
-            此任务已导出到项目；删除后会重新生成并更新（或清空）todolist.md 受控区块。
-          </Text>
-        ) : null}
       </View>
     </ScrollView>
   );

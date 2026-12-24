@@ -34,8 +34,6 @@ export const MAX_TREE_CHARS = 1800;
 export const MAX_GIT_STATUS_ENTRIES = 40;
 export const MAX_GIT_STATUS_CHARS = 800;
 export const MAX_GIT_LOG_CHARS = 600;
-export const MAX_OTHER_TODOS_COUNT = 8;
-export const MAX_OTHER_TODOS_CHARS = 1200;
 const L2_GIT_TIMEOUT_MS = 4000;
 const L2_GIT_MAX_BUFFER_BYTES = 1024 * 1024;
 
@@ -54,12 +52,6 @@ export const L2_IGNORED_DIRS = new Set([
 const SENSITIVE_EXACT_NAMES = new Set([".env", ".npmrc", ".pypirc", ".netrc", "secrets.json"]);
 const SENSITIVE_EXTENSIONS = [".pem", ".key", ".p12", ".pfx", ".jks"];
 const SENSITIVE_PREFIXES = [".env.", "id_rsa", "id_ed25519"];
-const STATUS_LABELS_ZH: Record<ProjectTodo["status"], string> = {
-  todo: "待开始",
-  in_progress: "进行中",
-  blocked: "阻塞",
-  done: "已完成",
-};
 
 export interface PreviewSnapshot {
   readonly previewId: string;
@@ -95,7 +87,6 @@ export interface PreviewSnapshot {
   readonly model: string;
   readonly contextLevel: ContextLevel;
   readonly l2Modules?: readonly string[];
-  readonly includedPersistedTodoIds: readonly string[];
   readonly secretToken: string;
   readonly systemPrompt: string;
   readonly userPrompt: string;
@@ -174,7 +165,7 @@ export function resolveLlmProfileForProject(options: {
   projectKey: string;
   explicitProfileId?: string;
 }): RouteProfileResult {
-  const { settings, identity, projectKey, explicitProfileId } = options;
+  const { settings, identity, explicitProfileId } = options;
 
   if (!settings || settings.status !== "ready") {
     const detail = settings?.status === "invalid" ? `（${settings.error}）` : "";
@@ -189,27 +180,12 @@ export function resolveLlmProfileForProject(options: {
     return {
       ok: false,
       code: "unconfirmed_project",
-      message: "项目身份未确认，已硬阻断 AI 外发（禁止回退到全局云端默认模型）。",
+      message: "项目身份未确认，已硬阻断 AI 外发。",
     };
   }
 
   const values = settings.values as PluginSettings;
   const profiles = values.llmProfiles ?? [];
-  const projectConfig = values.projectConfigs?.[projectKey];
-
-  // T11 / §2.6: If a project is explicitly bound to a missing profile, hard-block ALL outbound AI
-  // (including temporary profile overrides) until the user fixes or removes the broken binding.
-  let boundProfile: LlmProfile | undefined;
-  if (projectConfig?.preferredProfileId) {
-    boundProfile = profiles.find((p) => p.id === projectConfig.preferredProfileId);
-    if (!boundProfile) {
-      return {
-        ok: false,
-        code: "profile_blocked",
-        message: `当前项目绑定的模型方案 "${projectConfig.preferredProfileId}" 已缺失或被删除，已硬阻断 AI 外发（请先在设置页修正或解除绑定，禁止临时切换绕过）。`,
-      };
-    }
-  }
 
   let selectedProfile: LlmProfile | undefined;
   const overrideId = explicitProfileId?.trim();
@@ -223,8 +199,6 @@ export function resolveLlmProfileForProject(options: {
         message: `所选模型方案 "${overrideId}" 不存在，已阻断 AI 外发。`,
       };
     }
-  } else if (boundProfile) {
-    selectedProfile = boundProfile;
   } else if (values.defaultProfileId) {
     selectedProfile = profiles.find((p) => p.id === values.defaultProfileId);
     if (!selectedProfile) {
@@ -238,7 +212,7 @@ export function resolveLlmProfileForProject(options: {
     return {
       ok: false,
       code: "profile_missing",
-      message: "尚未配置模型方案，请先前往设置页添加 LLM Profile 并设为默认或绑定到本项目。",
+      message: "尚未配置模型方案，请先前往设置页添加 LLM Profile 并设为全局默认。",
     };
   }
 
@@ -791,73 +765,21 @@ export async function scanNonGitDirectoryTree(
   return { lines, truncated };
 }
 
-export function buildOtherPersistedTodosSummary(
-  todosForProject: readonly ProjectTodo[],
-  options: { currentTodoId?: string; maxCount?: number; maxChars?: number },
-): { lines: string[]; includedIds: string[] } {
-  const maxCount = options.maxCount ?? MAX_OTHER_TODOS_COUNT;
-  const maxChars = options.maxChars ?? MAX_OTHER_TODOS_CHARS;
-
-  const candidates = todosForProject
-    .filter((todo) => todo.lifecycle === "persisted" && todo.id !== options.currentTodoId)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, maxCount);
-
-  const lines: string[] = [];
-  const includedIds: string[] = [];
-  let usedChars = 0;
-
-  for (const todo of candidates) {
-    const openSteps = todo.nextSteps.filter((step) => !step.done).length;
-    const totalSteps = todo.nextSteps.length;
-    const noteSnippet = todo.progressNote.replace(/\s+/g, " ").trim().slice(0, 140);
-    const title = todo.title.replace(/\s+/g, " ").trim();
-    const parts = [
-      `- [${STATUS_LABELS_ZH[todo.status]}] ${title}`,
-      `未完成计划: ${openSteps}/${totalSteps}`,
-    ];
-    if (noteSnippet) {
-      parts.push(`摘要: ${noteSnippet}`);
-    }
-    const line = parts.join(" | ");
-    if (lines.length > 0 && usedChars + line.length + 1 > maxChars) {
-      break;
-    }
-    if (lines.length === 0 && line.length > maxChars) {
-      const clipped = truncateText(line, maxChars);
-      if (!clipped) break;
-      lines.push(clipped);
-      includedIds.push(todo.id);
-      break;
-    }
-    lines.push(line);
-    includedIds.push(todo.id);
-    usedChars += line.length + 1;
-  }
-
-  return { lines, includedIds };
-}
-
 export interface L2ProjectContextResult {
   text: string;
   modules: string[];
-  includedPersistedTodoIds: string[];
 }
 
 export async function collectL2ProjectContext(options: {
   identity: ProjectIdentity;
-  store: TodoStore;
-  projectKey: string;
-  currentTodoId?: string;
   maxChars: number;
 }): Promise<L2ProjectContextResult> {
   if (options.maxChars <= 0) {
-    return { text: "", modules: [], includedPersistedTodoIds: [] };
+    return { text: "", modules: [] };
   }
 
   const sections: string[] = [];
   const modules: string[] = [];
-  let includedPersistedTodoIds: string[] = [];
   let remainingBudget = options.maxChars;
 
   const pushSection = (header: string, body: string, moduleLabel: string) => {
@@ -978,25 +900,7 @@ export async function collectL2ProjectContext(options: {
     }
   }
 
-  // 4. Other persisted todos ONLY (strictly never read todolist.md or ephemeral todos)
-  if (remainingBudget > 60) {
-    const projectTodos = options.store.getTodosForProject(options.projectKey);
-    const otherSummary = buildOtherPersistedTodosSummary(projectTodos, {
-      currentTodoId: options.currentTodoId,
-      maxCount: MAX_OTHER_TODOS_COUNT,
-      maxChars: Math.min(MAX_OTHER_TODOS_CHARS, remainingBudget - 40),
-    });
-    if (otherSummary.lines.length > 0) {
-      includedPersistedTodoIds = otherSummary.includedIds;
-      pushSection(
-        "### 项目其他已沉淀任务摘要（仅来自 todos.json 的 persisted 项）",
-        otherSummary.lines.join("\n"),
-        `其他已沉淀任务 (${otherSummary.includedIds.length} 条)`,
-      );
-    }
-  }
-
-  // 5. Safe README.md head snippet (symlink/junction/large/binary/sensitive-rename rejected)
+  // 4. Safe README.md head snippet (symlink/junction/large/binary/sensitive-rename rejected)
   if (options.identity.workspaceRoot && !isBareDirItself && remainingBudget > 80) {
     const readme = await readSafeReadmeSnippet(
       options.identity.workspaceRoot,
@@ -1015,7 +919,6 @@ export async function collectL2ProjectContext(options: {
   return {
     text: sections.join("\n\n"),
     modules,
-    includedPersistedTodoIds,
   };
 }
 
@@ -1024,7 +927,7 @@ export function validateSyncOutputCompleteStepIds(
   currentTodo: Pick<ProjectTodo, "nextSteps">,
 ): { ok: true } | { ok: false; code: "invalid_model_output"; message: string } {
   const validIds = new Set(currentTodo.nextSteps.map((step) => step.id));
-  const seen = new Set<string>();
+  const seenComplete = new Set<string>();
   for (const stepId of output.completeStepIds) {
     if (!validIds.has(stepId)) {
       return {
@@ -1033,14 +936,39 @@ export function validateSyncOutputCompleteStepIds(
         message: `模型返回的 completeStepIds 包含不存在的步骤 ID "${stepId}"，已拒绝生成草稿。`,
       };
     }
-    if (seen.has(stepId)) {
+    if (seenComplete.has(stepId)) {
       return {
         ok: false,
         code: "invalid_model_output",
         message: `模型返回的 completeStepIds 存在重复步骤 ID "${stepId}"，已拒绝生成草稿。`,
       };
     }
-    seen.add(stepId);
+    seenComplete.add(stepId);
+  }
+  const seenRemove = new Set<string>();
+  for (const stepId of output.removeStepIds) {
+    if (!validIds.has(stepId)) {
+      return {
+        ok: false,
+        code: "invalid_model_output",
+        message: `模型返回的 removeStepIds 包含不存在的步骤 ID "${stepId}"，已拒绝生成草稿。`,
+      };
+    }
+    if (seenRemove.has(stepId)) {
+      return {
+        ok: false,
+        code: "invalid_model_output",
+        message: `模型返回的 removeStepIds 存在重复步骤 ID "${stepId}"，已拒绝生成草稿。`,
+      };
+    }
+    if (seenComplete.has(stepId)) {
+      return {
+        ok: false,
+        code: "invalid_model_output",
+        message: `步骤 ID "${stepId}" 同时出现在 completeStepIds 与 removeStepIds 中，已拒绝生成草稿。`,
+      };
+    }
+    seenRemove.add(stepId);
   }
   return { ok: true };
 }
@@ -1087,7 +1015,6 @@ export class ContextRegistry {
       ...input,
       workspaceIdentity: Object.freeze({ ...input.workspaceIdentity }),
       ...(input.l2Modules ? { l2Modules: Object.freeze([...input.l2Modules]) } : {}),
-      includedPersistedTodoIds: Object.freeze([...input.includedPersistedTodoIds]),
       profileSnapshot: Object.freeze({ ...input.profileSnapshot }),
       previewId,
       expiresAtMs,
@@ -1217,17 +1144,6 @@ export class ContextRegistry {
 
     const values = settings.values as PluginSettings;
     const profiles = values.llmProfiles ?? [];
-    const projectConfig = values.projectConfigs?.[preview.projectKey];
-    if (
-      projectConfig?.preferredProfileId &&
-      !profiles.some((item) => item.id === projectConfig.preferredProfileId)
-    ) {
-      return {
-        ok: false,
-        code: "profile_blocked",
-        message: `项目绑定的模型方案 "${projectConfig.preferredProfileId}" 已缺失，拒绝发送。`,
-      };
-    }
 
     const profile = profiles.find((item) => item.id === preview.profileId);
     if (!profile) {
@@ -1253,21 +1169,6 @@ export class ContextRegistry {
       };
     }
 
-    for (const includedId of preview.includedPersistedTodoIds) {
-      const included = store.getTodo(includedId);
-      if (
-        !included ||
-        included.projectKey !== preview.projectKey ||
-        included.lifecycle !== "persisted"
-      ) {
-        return {
-          ok: false,
-          code: "context_invalidated",
-          message: `上下文引用的已沉淀任务 "${includedId}" 已删除、变更项目或已降级为仅插件保存，已拒绝旧快照，请重新预览。`,
-        };
-      }
-    }
-
     let currentTodo: ProjectTodo | undefined;
     if (preview.mode === "sync") {
       currentTodo = preview.todoId ? store.getTodo(preview.todoId) : undefined;
@@ -1291,6 +1192,13 @@ export class ContextRegistry {
           ok: false,
           code: "conflict",
           message: "目标任务已解除与该对话的关联，请重新预览。",
+        };
+      }
+      if (anchor.archivedAt) {
+        return {
+          ok: false,
+          code: "validation",
+          message: "该关联对话已归档，不再支持同步。",
         };
       }
       if (anchor.needsResync) {

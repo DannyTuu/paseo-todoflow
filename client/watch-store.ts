@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from "react";
 import type { TodosWatchEvent } from "../shared/contracts";
-import type { TodoStatus } from "../shared/schema";
 
 export type WatchConnectionStatus = "connecting" | "live" | "error";
 
@@ -66,20 +65,6 @@ export const watchStore = {
 export function useTodosWatch(): WatchSnapshot {
   return useSyncExternalStore(watchStore.subscribe, watchStore.getSnapshot);
 }
-
-export const STATUS_OPTIONS: readonly { value: TodoStatus; label: string }[] = [
-  { value: "todo", label: "待开始" },
-  { value: "in_progress", label: "进行中" },
-  { value: "blocked", label: "阻塞" },
-  { value: "done", label: "已完成" },
-];
-
-export const STATUS_LABELS: Record<TodoStatus, string> = {
-  todo: "待开始",
-  in_progress: "进行中",
-  blocked: "阻塞",
-  done: "已完成",
-};
 
 export function formatShortDate(iso: string): string {
   const date = new Date(iso);

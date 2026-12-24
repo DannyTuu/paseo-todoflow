@@ -10,32 +10,24 @@ import {
 } from "@getpaseo/plugin/client";
 import { FlatList, Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import {
   aiApplyDiffRpc,
   aiPreviewContextRpc,
   aiSyncDiffRpc,
-  markdownExportRpc,
   projectResolveRpc,
   todosCreateRpc,
-  todosDeleteRpc,
   todosLinkAgentRpc,
   todosMarkReadRpc,
   todosUpdateRpc,
-  type MarkdownExportResult,
   type ProjectResolveOutput,
 } from "../shared/contracts";
-import type { ProjectTodo, TodoAnchor, TodoStatus } from "../shared/schema";
+import { trimAiNewStepsToOpenLimit, type ProjectTodo, type TodoAnchor } from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
 import { AiSyncDrawer } from "./AiSyncDrawer";
 import { TodoCardEditor } from "./TodoCardEditor";
-import {
-  STATUS_LABELS,
-  STATUS_OPTIONS,
-  formatShortDate,
-  useTodosWatch,
-} from "./watch-store";
+import { formatShortDate, useTodosWatch } from "./watch-store";
 
 export const todoPanelParamsSchema = z.object({
   action: z.enum(["open", "create", "mount"]).optional(),
@@ -82,13 +74,6 @@ function PickerAgentRow({ agentRef, selected, theme, onSelect }: PickerAgentRowP
   );
 }
 
-interface PendingTakeover {
-  projectKey: string;
-  targetPath: string;
-  expectedFileSha256: string;
-  message: string;
-}
-
 interface CaptureModalState {
   open: boolean;
   mode: "create" | "mount";
@@ -97,6 +82,7 @@ interface CaptureModalState {
   title: string;
   note: string;
   onlyLinkedToAgent: boolean;
+  selectedTodoId: string | null;
 }
 
 const CLOSED_CAPTURE_STATE: CaptureModalState = {
@@ -107,6 +93,7 @@ const CLOSED_CAPTURE_STATE: CaptureModalState = {
   title: "",
   note: "",
   onlyLinkedToAgent: false,
+  selectedTodoId: null,
 };
 
 function selectFocusedPanelId(state: {
@@ -139,6 +126,10 @@ function selectFocusedNativeAgentTitle(state: {
   return tab.title || null;
 }
 
+export interface TodoPanelProps extends PluginWorkspacePanelProps<TodoPanelParams> {
+  onOpenSettings?: () => void;
+}
+
 export function TodoPanel({
   theme,
   layout,
@@ -147,7 +138,8 @@ export function TodoPanel({
   params,
   revision,
   navigation,
-}: PluginWorkspacePanelProps<TodoPanelParams>) {
+  onOpenSettings,
+}: TodoPanelProps) {
   const workspaceDir = useWorkspace(workspaceId, (workspace) => workspace.directory);
   const workspaceName = useWorkspace(workspaceId, (workspace) => workspace.name);
 
@@ -166,24 +158,17 @@ export function TodoPanel({
   const syncDiff = useRpc(aiSyncDiffRpc);
   const applyDiff = useRpc(aiApplyDiffRpc);
   const syncInFlight = useRef(false);
-  const [syncing, setSyncing] = useState(false);
+  const [syncingAnchorKey, setSyncingAnchorKey] = useState<string | null>(null);
   const resolveProject = useRpc(projectResolveRpc);
   const createTodo = useRpc(todosCreateRpc);
-  const deleteTodo = useRpc(todosDeleteRpc);
   const linkAgent = useRpc(todosLinkAgentRpc);
   const markRead = useRpc(todosMarkReadRpc);
   const updateTodo = useRpc(todosUpdateRpc);
-  const exportMarkdown = useRpc(markdownExportRpc);
 
   const [projectInfo, setProjectInfo] = useState<ProjectResolveOutput | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [scope, setScope] = useState<"project" | "all">("project");
-  const [statusFilter, setStatusFilter] = useState<TodoStatus | "all">("all");
-  const [searchQuery, setSearchQuery] = useState("");
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
-  const [doneExpanded, setDoneExpanded] = useState(false);
-  const [confirmCleanupOpen, setConfirmCleanupOpen] = useState(false);
-  const [cleanupBusy, setCleanupBusy] = useState(false);
   const [editingTodoId, setEditingTodoId] = useState<string | null>(null);
   const [aiDrawer, setAiDrawer] = useState<{
     mode: "new" | "sync";
@@ -198,11 +183,9 @@ export function TodoPanel({
   const [captureBusy, setCaptureBusy] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
 
-  const [exportBusy, setExportBusy] = useState(false);
   const [markingAnchorKey, setMarkingAnchorKey] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
-  const [pendingTakeover, setPendingTakeover] = useState<PendingTakeover | null>(null);
 
   const lastHandledRevisionRef = useRef<number>(-1);
 
@@ -241,6 +224,7 @@ export function TodoPanel({
         title: "",
         note: params.note ?? "",
         onlyLinkedToAgent: false,
+        selectedTodoId: null,
       });
     } else if (params.action === "mount") {
       setEditingTodoId(null);
@@ -253,6 +237,7 @@ export function TodoPanel({
         title: "",
         note: params.note ?? "",
         onlyLinkedToAgent: Boolean(params.agentId),
+        selectedTodoId: null,
       });
     }
   }, [params.action, params.agentId, params.note, revision, focusedAgentId, focusedAgentTitle]);
@@ -260,19 +245,8 @@ export function TodoPanel({
   const health = watch.event?.health ?? { status: "ok" as const };
   const readOnly = health.status !== "ok";
   const allTodos = watch.event?.todos ?? [];
-  const allExports = watch.event?.projectExports ?? {};
 
   const activeProjectKey = projectInfo?.projectKey ?? null;
-
-  const projectExportEntries = useMemo(() => {
-    if (!activeProjectKey) return [];
-    return Object.values(allExports).filter((entry) => entry.projectKey === activeProjectKey);
-  }, [allExports, activeProjectKey]);
-
-  const hasPendingOrFailedExport = useMemo(
-    () => projectExportEntries.some((entry) => entry.pendingExport || Boolean(entry.lastError)),
-    [projectExportEntries],
-  );
 
   const scopedTodos = useMemo(() => {
     return allTodos
@@ -301,59 +275,34 @@ export function TodoPanel({
     }
   }, [selectedTag, availableTags]);
 
-  const filteredTodos = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return scopedTodos.filter((todo) => {
-      if (selectedTag && !todo.tags.includes(selectedTag)) {
-        return false;
-      }
-      if (q) {
-        const hitTitle = todo.title.toLowerCase().includes(q);
-        const hitNote = todo.progressNote.toLowerCase().includes(q);
-        const hitTag = todo.tags.some((tag) => tag.toLowerCase().includes(q));
-        if (!hitTitle && !hitNote && !hitTag) {
-          return false;
-        }
-      }
-      if (statusFilter !== "all" && todo.status !== statusFilter) {
-        return false;
-      }
-      return true;
-    });
-  }, [scopedTodos, selectedTag, searchQuery, statusFilter]);
-
   const visibleTodos = useMemo(() => {
-    if (statusFilter === "all") {
-      return filteredTodos.filter((todo) => todo.status !== "done");
-    }
-    return filteredTodos;
-  }, [filteredTodos, statusFilter]);
+    if (!selectedTag) return scopedTodos;
+    return scopedTodos.filter((todo) => todo.tags.includes(selectedTag));
+  }, [scopedTodos, selectedTag]);
 
-  const archivedDoneTodos = useMemo(() => {
-    if (statusFilter !== "all") return [];
-    return filteredTodos.filter((todo) => todo.status === "done");
-  }, [filteredTodos, statusFilter]);
-
-  const doneEphemeralInProject = useMemo(() => {
-    if (!activeProjectKey) return [];
-    return allTodos.filter(
-      (todo) =>
-        todo.projectKey === activeProjectKey &&
-        todo.lifecycle === "ephemeral" &&
-        todo.status === "done",
-    );
-  }, [allTodos, activeProjectKey]);
-
-  const unfinishedForMount = useMemo(() => {
+  const mountCandidates = useMemo(() => {
     return allTodos.filter((todo) => {
       if (activeProjectKey && todo.projectKey !== activeProjectKey) return false;
-      if (todo.status === "done") return false;
       if (capture.onlyLinkedToAgent && capture.agentId) {
         return todo.anchors.some((anchor) => anchor.agentId === capture.agentId);
       }
       return true;
     });
   }, [allTodos, activeProjectKey, capture.onlyLinkedToAgent, capture.agentId]);
+
+  const selectedMountTodo = useMemo(
+    () =>
+      capture.selectedTodoId
+        ? mountCandidates.find((todo) => todo.id === capture.selectedTodoId) ?? null
+        : null,
+    [mountCandidates, capture.selectedTodoId],
+  );
+
+  useEffect(() => {
+    if (capture.selectedTodoId && !mountCandidates.some((todo) => todo.id === capture.selectedTodoId)) {
+      setCapture((prev) => ({ ...prev, selectedTodoId: null }));
+    }
+  }, [capture.selectedTodoId, mountCandidates]);
 
   const editingTodo = useMemo(
     () => (editingTodoId ? allTodos.find((item) => item.id === editingTodoId) ?? null : null),
@@ -545,93 +494,6 @@ export function TodoPanel({
     };
   }, [theme, layout.compact]);
 
-  function handleExportResults(results: MarkdownExportResult[]) {
-    for (const result of results) {
-      if (result.ok) {
-        setBannerError(null);
-        setBannerSuccess(`已导出至 ${result.targetPath}（${result.action}）`);
-      } else if (result.code === "takeover_required" && result.targetPath && result.expectedFileSha256) {
-        setPendingTakeover({
-          projectKey: result.projectKey,
-          targetPath: result.targetPath,
-          expectedFileSha256: result.expectedFileSha256,
-          message: result.message,
-        });
-      } else {
-        setBannerSuccess(null);
-        setBannerError(result.message);
-      }
-    }
-  }
-
-  async function runExport(options?: {
-    targetPath?: string;
-    confirmTakeover?: { targetPath: string; expectedFileSha256: string };
-  }) {
-    if (!activeProjectKey) return;
-    setExportBusy(true);
-    setBannerError(null);
-    setBannerSuccess(null);
-    const explicitTarget = options?.confirmTakeover?.targetPath ?? options?.targetPath;
-    try {
-      const result = await exportMarkdown({
-        projectKey: activeProjectKey,
-        workspaceId,
-        workspaceRoot: projectInfo?.workspaceRoot,
-        mainWorktreeRoot: projectInfo?.mainWorktreeRoot,
-        ...(explicitTarget ? { targetPath: explicitTarget } : {}),
-        ...(options?.confirmTakeover
-          ? {
-              confirmTakeover: true,
-              expectedFileSha256: options.confirmTakeover.expectedFileSha256,
-            }
-          : {}),
-      });
-      setPendingTakeover(null);
-      handleExportResults([result]);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setExportBusy(false);
-    }
-  }
-
-  async function handleCleanupDoneEphemeral() {
-    if (readOnly || !activeProjectKey || doneEphemeralInProject.length === 0) {
-      setConfirmCleanupOpen(false);
-      return;
-    }
-    setCleanupBusy(true);
-    setBannerError(null);
-    setBannerSuccess(null);
-    let deletedCount = 0;
-    const failures: string[] = [];
-    for (const todo of doneEphemeralInProject) {
-      try {
-        const res = await deleteTodo({
-          id: todo.id,
-          expectedRevision: todo.revision,
-          workspaceId,
-        });
-        if (res.ok) {
-          deletedCount += 1;
-        } else {
-          failures.push(`${todo.title}：${res.message}`);
-        }
-      } catch (err) {
-        failures.push(`${todo.title}：${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-    setCleanupBusy(false);
-    setConfirmCleanupOpen(false);
-    if (deletedCount > 0) {
-      setBannerSuccess(`已清理 ${deletedCount} 条已完成临时项`);
-    }
-    if (failures.length > 0) {
-      setBannerError(`部分清理失败（${failures.length} 条）：${failures[0]}`);
-    }
-  }
-
   async function handleMarkAnchorRead(todo: ProjectTodo, anchor: TodoAnchor) {
     if (readOnly) return;
     const key = `${todo.id}::${anchor.agentId}`;
@@ -662,7 +524,11 @@ export function TodoPanel({
     }
   }
 
-  async function handleAiSync(todo: ProjectTodo, agentId: string, agentTitle?: string | null) {
+  async function handleAiSync(
+    todo: ProjectTodo,
+    agentId: string,
+    agentTitle?: string | null,
+  ): Promise<{ ok: boolean; message: string; todo?: ProjectTodo } | void> {
     if (readOnly || syncInFlight.current) return;
     const openReview = () => setAiDrawer({ mode: "sync", agentId, agentTitle, todoId: todo.id });
     if (settings.status !== "ready" || !settings.values.oneClickSync || settings.saveError || settings.saving) {
@@ -671,15 +537,22 @@ export function TodoPanel({
     }
 
     // Start only on the user's click. Settings updates and rerenders must never send a request.
+    const anchorKey = `${todo.id}::${agentId}`;
     syncInFlight.current = true;
-    setSyncing(true);
+    setSyncingAnchorKey(anchorKey);
     setBannerError(null);
     setBannerSuccess(null);
     try {
       const preview = await previewContext({
         mode: "sync", todoId: todo.id, projectKey: todo.projectKey, workspaceId, agentId,
       });
-      if (!preview.ok) throw new Error(preview.message);
+      if (!preview.ok) {
+        if (preview.code === "no_new_turns") {
+          setBannerSuccess(preview.message);
+          return { ok: true, message: preview.message };
+        }
+        throw new Error(preview.message);
+      }
       if (preview.settingsRevision !== settings.revision || preview.baseRevision !== todo.revision) {
         throw new Error("设置或任务已更新，请刷新后再同步。");
       }
@@ -689,6 +562,12 @@ export function TodoPanel({
       }
       const draft = await syncDiff({ previewId: preview.previewId });
       if (!draft.ok) throw new Error(draft.message);
+      const trimmedNewSteps = trimAiNewStepsToOpenLimit(
+        draft.currentTodo.nextSteps,
+        draft.diff.completeStepIds,
+        draft.diff.removeStepIds,
+        draft.diff.newSteps,
+      );
       const result = await applyDiff({
         draftId: draft.draftId,
         todoId: todo.id,
@@ -697,22 +576,24 @@ export function TodoPanel({
         expectedSyncedEpoch: draft.expectedSyncedEpoch,
         expectedSyncedSeq: draft.expectedSyncedSeq,
         acceptTitle: true,
-        acceptStatus: true,
         acceptProgressNote: true,
         acceptCompleteStepIds: draft.diff.completeStepIds,
-        acceptNewSteps: draft.diff.newSteps,
+        acceptRemoveStepIds: draft.diff.removeStepIds,
+        acceptNewSteps: trimmedNewSteps,
         skipOversizedTurn: false,
         deferCursorAdvance: false,
       });
       if (!result.ok) throw new Error(result.message);
-      if (result.todo.status === "done") setDoneExpanded(true);
-      setBannerSuccess(`已同步「${result.todo.title}」${result.hasUnsyncedActivity ? "，仍有新对话待同步" : ""}。`);
+      const message = `已同步「${result.todo.title}」${result.hasUnsyncedActivity ? "，仍有新对话待同步" : ""}。`;
+      setBannerSuccess(message);
+      return { ok: true, message, todo: result.todo };
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      setBannerError(message);
+      return { ok: false, message };
     } finally {
       syncInFlight.current = false;
-      setSyncing(false);
-      setEditingTodoId(null);
+      setSyncingAnchorKey((prev) => (prev === anchorKey ? null : prev));
     }
   }
 
@@ -737,34 +618,6 @@ export function TodoPanel({
     }
   }
 
-  async function handleToggleLifecycle(todo: ProjectTodo) {
-    if (readOnly) return;
-    const nextLifecycle = todo.lifecycle === "persisted" ? "ephemeral" : "persisted";
-    setBannerError(null);
-    setBannerSuccess(null);
-    try {
-      const result = await updateTodo({
-        id: todo.id,
-        expectedRevision: todo.revision,
-        workspaceId,
-        lifecycle: nextLifecycle,
-      });
-      if (!result.ok) {
-        setBannerError(result.message);
-        return;
-      }
-      if (result.exportResults && result.exportResults.length > 0) {
-        handleExportResults(result.exportResults);
-      } else if (nextLifecycle === "persisted") {
-        setBannerSuccess("已标记为沉淀；点击「导出到项目」写入 todolist.md。");
-      } else {
-        setBannerSuccess("已切回仅插件保存。");
-      }
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
   async function submitCreate() {
     if (!activeProjectKey) return;
     const trimmedTitle = capture.title.trim();
@@ -781,7 +634,6 @@ export function TodoPanel({
         workspaceId,
         title: trimmedTitle,
         progressNote: capture.note.trim(),
-        lifecycle: "ephemeral",
         ...(capture.agentId
           ? {
               anchor: {
@@ -849,69 +701,6 @@ export function TodoPanel({
     });
   }
 
-  function statusColor(status: TodoStatus): string {
-    if (status === "done") return theme.colors.statusSuccess;
-    if (status === "blocked") return theme.colors.statusDanger;
-    if (status === "in_progress") return theme.colors.accent;
-    return theme.colors.foregroundMuted;
-  }
-
-  const takeoverModal = (
-    <Modal
-      title="确认接管已有受控区块"
-      open={Boolean(pendingTakeover)}
-      onOpenChange={(open) => {
-        if (!open) setPendingTakeover(null);
-      }}
-    >
-      <Modal.Content>
-        <View style={{ gap: 10 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: styles.fontSm }}>
-            {pendingTakeover?.message}
-          </Text>
-          <Text style={styles.metaText}>目标文件：{pendingTakeover?.targetPath}</Text>
-          <Text style={styles.metaText}>文件 SHA-256：{pendingTakeover?.expectedFileSha256}</Text>
-          <Text style={styles.warnText}>
-            确认后仅替换受控标记之间的内容，区块外内容保持不变；若文件在确认前发生变化需重新确认。
-          </Text>
-          <View style={[styles.row, { justifyContent: "flex-end" }]}>
-            <Pressable
-              accessibilityRole="button"
-              style={styles.secondaryBtn}
-              onPress={() => setPendingTakeover(null)}
-            >
-              <Text style={styles.secondaryBtnText}>取消</Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              disabled={exportBusy}
-              style={[styles.primaryBtn, { opacity: exportBusy ? 0.5 : 1 }]}
-              onPress={() => {
-                if (!pendingTakeover) return;
-                void runExport({
-                  confirmTakeover: {
-                    targetPath: pendingTakeover.targetPath,
-                    expectedFileSha256: pendingTakeover.expectedFileSha256,
-                  },
-                });
-              }}
-            >
-              <Text style={styles.primaryBtnText}>确认接管并导出</Text>
-            </Pressable>
-          </View>
-        </View>
-      </Modal.Content>
-    </Modal>
-  );
-
-  if (syncing) {
-    return (
-      <View style={[styles.root, { padding: styles.pad }]}>
-        <Text style={styles.metaText}>正在同步对话进度和计划步骤…</Text>
-      </View>
-    );
-  }
-
   if (aiDrawer) {
     const syncTodo = aiDrawer.todoId
       ? allTodos.find((item) => item.id === aiDrawer.todoId) ?? null
@@ -925,53 +714,51 @@ export function TodoPanel({
         : projectInfo?.projectName || workspaceName || drawerProjectKey || "";
     if (drawerProjectKey) {
       return (
-        <>
-          <AiSyncDrawer
-            mode={aiDrawer.mode}
-            projectKey={drawerProjectKey}
-            projectName={drawerProjectName}
-            workspaceId={workspaceId}
-            hostId={host.id}
-            initialAgentId={aiDrawer.agentId}
-            initialAgentTitle={aiDrawer.agentTitle}
-            todo={syncTodo}
-            readOnly={readOnly}
-            theme={theme}
-            layout={layout}
-            onClose={() => setAiDrawer(null)}
-            onSuccess={(message) => {
-              setBannerError(null);
-              setBannerSuccess(message);
-              if (aiDrawer.mode === "sync") {
-                setEditingTodoId(null);
-              }
-            }}
-          />
-          {takeoverModal}
-        </>
+        <AiSyncDrawer
+          mode={aiDrawer.mode}
+          projectKey={drawerProjectKey}
+          projectName={drawerProjectName}
+          workspaceId={workspaceId}
+          hostId={host.id}
+          initialAgentId={aiDrawer.agentId}
+          initialAgentTitle={aiDrawer.agentTitle}
+          todo={syncTodo}
+          readOnly={readOnly}
+          theme={theme}
+          layout={layout}
+          onClose={() => setAiDrawer(null)}
+          onSuccess={(message) => {
+            setBannerError(null);
+            setBannerSuccess(message);
+            if (aiDrawer.mode === "sync") {
+              setEditingTodoId(null);
+            }
+          }}
+        />
       );
     }
   }
 
   if (editingTodo) {
+    const editingSyncingAgentId =
+      syncingAnchorKey && syncingAnchorKey.startsWith(`${editingTodo.id}::`)
+        ? syncingAnchorKey.slice(editingTodo.id.length + 2)
+        : null;
     return (
-      <>
-        <TodoCardEditor
-          todo={editingTodo}
-          workspaceId={workspaceId}
-          focusedAgentId={focusedAgentId}
-          focusedAgentTitle={focusedAgentTitle}
-          hostId={host.id}
-          readOnly={readOnly}
-          theme={theme}
-          layout={layout}
-          navigation={navigation}
-          onClose={() => setEditingTodoId(null)}
-          onExportResult={handleExportResults}
-          onOpenAiSync={(agentId, agentTitle) => void handleAiSync(editingTodo, agentId, agentTitle)}
-        />
-        {takeoverModal}
-      </>
+      <TodoCardEditor
+        todo={editingTodo}
+        workspaceId={workspaceId}
+        focusedAgentId={focusedAgentId}
+        focusedAgentTitle={focusedAgentTitle}
+        hostId={host.id}
+        readOnly={readOnly}
+        theme={theme}
+        layout={layout}
+        navigation={navigation}
+        syncingAgentId={editingSyncingAgentId}
+        onClose={() => setEditingTodoId(null)}
+        onOpenAiSync={(agentId, agentTitle) => handleAiSync(editingTodo, agentId, agentTitle)}
+      />
     );
   }
 
@@ -979,12 +766,16 @@ export function TodoPanel({
     const doneSteps = todo.nextSteps.filter((step) => step.done).length;
     const noteExpanded = expandedNoteId === todo.id;
     const isExpanded = expandedAnchorIds.has(todo.id);
-    const hasNeedsResync = todo.anchors.some((anchor) => anchor.needsResync);
-    const hasUnsyncedActivity = todo.anchors.some((anchor) => anchor.hasUnsyncedActivity);
-    // Prioritize anchors needing attention so collapsed cards still expose actionable status.
+    const hasNeedsResync = todo.anchors.some(
+      (anchor) => !anchor.archivedAt && anchor.needsResync,
+    );
+    const hasUnsyncedActivity = todo.anchors.some(
+      (anchor) => !anchor.archivedAt && anchor.hasUnsyncedActivity,
+    );
+    // Prioritize active anchors needing attention; archived anchors always sort after active ones.
     const sortedAnchors = [...todo.anchors].sort((a, b) => {
       const rank = (anchor: TodoAnchor) =>
-        anchor.needsResync ? 0 : anchor.hasUnsyncedActivity ? 1 : 2;
+        anchor.archivedAt ? 3 : anchor.needsResync ? 0 : anchor.hasUnsyncedActivity ? 1 : 2;
       const diff = rank(a) - rank(b);
       if (diff !== 0) return diff;
       return b.linkedAt.localeCompare(a.linkedAt);
@@ -992,7 +783,7 @@ export function TodoPanel({
     const shownAnchors = isExpanded ? sortedAnchors : sortedAnchors.slice(0, 1);
     const hiddenPendingCount = sortedAnchors
       .slice(1)
-      .filter((anchor) => anchor.needsResync || anchor.hasUnsyncedActivity).length;
+      .filter((anchor) => !anchor.archivedAt && (anchor.needsResync || anchor.hasUnsyncedActivity)).length;
 
     return (
       <View style={styles.card}>
@@ -1004,11 +795,6 @@ export function TodoPanel({
           >
             <Text style={styles.cardTitle}>{todo.title}</Text>
           </Pressable>
-          <View style={styles.badge}>
-            <Text style={{ color: statusColor(todo.status), fontSize: Math.max(10, styles.fontSm - 1), fontWeight: "600" }}>
-              {STATUS_LABELS[todo.status]}
-            </Text>
-          </View>
         </View>
 
         <View style={styles.wrapRow}>
@@ -1065,19 +851,6 @@ export function TodoPanel({
               </Text>
             </View>
           ) : null}
-          <View style={styles.badge}>
-            <Text
-              style={{
-                color:
-                  todo.lifecycle === "persisted"
-                    ? theme.colors.statusSuccess
-                    : theme.colors.foregroundMuted,
-                fontSize: Math.max(10, styles.fontSm - 1),
-              }}
-            >
-              {todo.lifecycle === "persisted" ? "已导出到项目" : "仅插件保存"}
-            </Text>
-          </View>
           {scope === "all" ? (
             <View style={styles.badge}>
               <Text style={styles.metaText}>{todo.projectName}</Text>
@@ -1153,15 +926,18 @@ export function TodoPanel({
         {shownAnchors.length > 0 ? (
           <View style={{ gap: 4 }}>
             {shownAnchors.map((anchor) => {
+              const isArchived = Boolean(anchor.archivedAt);
               const anchorKey = `${todo.id}::${anchor.agentId}`;
               const isMarking = markingAnchorKey === anchorKey;
-              const anchorDotColor = anchor.needsResync
-                ? theme.colors.statusWarning
-                : anchor.hasUnsyncedActivity
-                  ? theme.colors.statusDanger
-                  : null;
+              const anchorDotColor = isArchived
+                ? null
+                : anchor.needsResync
+                  ? theme.colors.statusWarning
+                  : anchor.hasUnsyncedActivity
+                    ? theme.colors.statusDanger
+                    : null;
               return (
-                <View key={anchor.agentId} style={[styles.row, { gap: 6 }]}>
+                <View key={anchor.agentId} style={[styles.row, { gap: 6, opacity: isArchived ? 0.78 : 1 }]}>
                   <Pressable
                     accessibilityRole="button"
                     disabled={!canOpenAgent}
@@ -1186,19 +962,40 @@ export function TodoPanel({
                     <Icon
                       name="MessageSquare"
                       size={13}
-                      color={canOpenAgent ? theme.colors.accent : theme.colors.foregroundMuted}
+                      color={
+                        isArchived
+                          ? theme.colors.foregroundMuted
+                          : canOpenAgent
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted
+                      }
                     />
                     <Text
                       numberOfLines={1}
                       style={{
                         flex: 1,
                         fontSize: styles.fontSm,
-                        color: canOpenAgent ? theme.colors.accent : theme.colors.foregroundMuted,
+                        color: isArchived
+                          ? theme.colors.foregroundMuted
+                          : canOpenAgent
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted,
                       }}
                     >
                       {anchor.chatTitle || anchor.agentId}
                     </Text>
-                    {anchor.needsResync ? (
+                    {isArchived ? (
+                      <View style={styles.badge}>
+                        <Text
+                          style={{
+                            color: theme.colors.foregroundMuted,
+                            fontSize: Math.max(10, styles.fontSm - 2),
+                          }}
+                        >
+                          已归档
+                        </Text>
+                      </View>
+                    ) : anchor.needsResync ? (
                       <Text
                         style={{
                           color: theme.colors.statusWarning,
@@ -1222,7 +1019,7 @@ export function TodoPanel({
                       <Text style={styles.metaText}>{formatShortDate(anchor.linkedAt)}</Text>
                     )}
                   </Pressable>
-                  {anchor.needsResync || anchor.hasUnsyncedActivity ? (
+                  {!isArchived && (anchor.needsResync || anchor.hasUnsyncedActivity) ? (
                     <Pressable
                       accessibilityRole="button"
                       disabled={readOnly || isMarking}
@@ -1241,25 +1038,34 @@ export function TodoPanel({
                       </Text>
                     </Pressable>
                   ) : null}
-                  {!anchor.needsResync ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={readOnly || !todo.projectKey}
-                      onPress={() => void handleAiSync(todo, anchor.agentId, anchor.chatTitle)}
-                      style={[
-                        styles.secondaryBtn,
-                        {
-                          paddingHorizontal: 6,
-                          paddingVertical: 2,
-                          opacity: readOnly || !todo.projectKey ? 0.5 : 1,
-                        },
-                      ]}
-                    >
-                      <Text style={{ color: theme.colors.accent, fontSize: Math.max(10, styles.fontSm - 1) }}>
-                        AI 同步
-                      </Text>
-                    </Pressable>
-                  ) : null}
+                  {!isArchived && !anchor.needsResync ? (() => {
+                    const isSyncingThis = syncingAnchorKey === anchorKey;
+                    const isAnySyncing = syncingAnchorKey !== null;
+                    return (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={readOnly || !todo.projectKey || isAnySyncing}
+                        onPress={() => void handleAiSync(todo, anchor.agentId, anchor.chatTitle)}
+                        style={[
+                          styles.secondaryBtn,
+                          styles.row,
+                          {
+                            gap: 4,
+                            paddingHorizontal: 6,
+                            paddingVertical: 2,
+                            opacity: readOnly || !todo.projectKey || (isAnySyncing && !isSyncingThis) ? 0.5 : 1,
+                          },
+                        ]}
+                      >
+                        {isSyncingThis ? (
+                          <ActivityIndicator size="small" color={theme.colors.accent} />
+                        ) : null}
+                        <Text style={{ color: theme.colors.accent, fontSize: Math.max(10, styles.fontSm - 1) }}>
+                          {isSyncingThis ? "同步中" : "AI 同步"}
+                        </Text>
+                      </Pressable>
+                    );
+                  })() : null}
                 </View>
               );
             })}
@@ -1276,16 +1082,6 @@ export function TodoPanel({
         ) : null}
 
         <View style={[styles.wrapRow, { justifyContent: "flex-end" }]}>
-          <Pressable
-            accessibilityRole="button"
-            disabled={readOnly}
-            style={[styles.secondaryBtn, { opacity: readOnly ? 0.5 : 1 }]}
-            onPress={() => void handleToggleLifecycle(todo)}
-          >
-            <Text style={styles.secondaryBtnText}>
-              {todo.lifecycle === "persisted" ? "取消沉淀" : "沉淀到项目"}
-            </Text>
-          </Pressable>
           <Pressable
             accessibilityRole="button"
             style={styles.secondaryBtn}
@@ -1332,84 +1128,37 @@ export function TodoPanel({
                 title: "",
                 note: "",
                 onlyLinkedToAgent: false,
+                selectedTodoId: null,
               });
             }}
           >
             <Text style={styles.primaryBtnText}>+ 新建</Text>
           </Pressable>
-        </View>
-
-        <View style={[styles.wrapRow, { justifyContent: "space-between" }]}>
-          <View style={styles.row}>
-            <Pressable
-              accessibilityRole="button"
-              style={[styles.chip, scope === "project" ? styles.chipActive : null]}
-              onPress={() => setScope("project")}
-            >
-              <Text style={scope === "project" ? styles.chipTextActive : styles.chipText}>当前项目</Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              style={[styles.chip, scope === "all" ? styles.chipActive : null]}
-              onPress={() => setScope("all")}
-            >
-              <Text style={scope === "all" ? styles.chipTextActive : styles.chipText}>全部项目</Text>
-            </Pressable>
-          </View>
           <Pressable
             accessibilityRole="button"
-            disabled={exportBusy || readOnly || !activeProjectKey}
-            style={[
-              styles.secondaryBtn,
-              { opacity: exportBusy || readOnly || !activeProjectKey ? 0.5 : 1 },
-            ]}
-            onPress={() => void runExport()}
+            accessibilityLabel="打开设置"
+            style={[styles.secondaryBtn, { paddingHorizontal: 7, paddingVertical: 5 }]}
+            onPress={() => onOpenSettings?.()}
           >
-            <Text style={styles.secondaryBtnText}>
-              {exportBusy ? "导出中..." : "导出到项目"}
-            </Text>
+            <Icon name="Settings" size={14} color={theme.colors.foreground} />
           </Pressable>
         </View>
-
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
-          <Pressable
-            accessibilityRole="button"
-            style={[styles.chip, statusFilter === "all" ? styles.chipActive : null]}
-            onPress={() => setStatusFilter("all")}
-          >
-            <Text style={statusFilter === "all" ? styles.chipTextActive : styles.chipText}>全部</Text>
-          </Pressable>
-          {STATUS_OPTIONS.map((opt) => (
-            <Pressable
-              key={opt.value}
-              accessibilityRole="button"
-              style={[styles.chip, statusFilter === opt.value ? styles.chipActive : null]}
-              onPress={() => setStatusFilter(opt.value)}
-            >
-              <Text style={statusFilter === opt.value ? styles.chipTextActive : styles.chipText}>
-                {opt.label}
-              </Text>
-            </Pressable>
-          ))}
-        </ScrollView>
 
         <View style={styles.row}>
-          <TextInput
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            placeholder="搜索标题、进度或标签..."
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={[styles.input, { flex: 1, paddingVertical: layout.compact ? 6 : 7 }]}
-          />
-          {searchQuery.length > 0 ? (
-            <Pressable
-              accessibilityRole="button"
-              style={styles.secondaryBtn}
-              onPress={() => setSearchQuery("")}
-            >
-              <Text style={styles.secondaryBtnText}>清空</Text>
-            </Pressable>
-          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            style={[styles.chip, scope === "project" ? styles.chipActive : null]}
+            onPress={() => setScope("project")}
+          >
+            <Text style={scope === "project" ? styles.chipTextActive : styles.chipText}>当前项目</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            style={[styles.chip, scope === "all" ? styles.chipActive : null]}
+            onPress={() => setScope("all")}
+          >
+            <Text style={scope === "all" ? styles.chipTextActive : styles.chipText}>全部项目</Text>
+          </Pressable>
         </View>
 
         {availableTags.length > 0 ? (
@@ -1446,7 +1195,6 @@ export function TodoPanel({
             : `无原生 Agent 焦点${focusedPanelId ? ` (${focusedPanelId})` : ""}`}
           {watch.status === "connecting" ? " · 正在连接..." : ""}
           {projectInfo?.status === "unconfirmed" ? " · 项目身份未确认" : ""}
-          {projectInfo?.isBareRepo ? " · Bare 仓（请在设置切换 workspace_cwd）" : ""}
         </Text>
       </View>
   );
@@ -1487,34 +1235,6 @@ export function TodoPanel({
               </View>
             ) : null}
 
-            {hasPendingOrFailedExport ? (
-              <View style={styles.bannerWarn}>
-                <Text style={[styles.warnText, { fontWeight: "600" }]}>
-                  项目存在待导出或导出失败的目标
-                </Text>
-                {projectExportEntries
-                  .filter((entry) => entry.pendingExport || Boolean(entry.lastError))
-                  .map((entry) => (
-                    <View
-                      key={`${entry.projectKey}::${entry.targetPath}`}
-                      style={[styles.row, { justifyContent: "space-between", alignItems: "center" }]}
-                    >
-                      <Text style={[styles.metaText, { flex: 1 }]}>
-                        {entry.targetPath}：{entry.lastError ? entry.lastError : "待同步写入受控区块"}
-                      </Text>
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={exportBusy || readOnly}
-                        style={[styles.secondaryBtn, { opacity: exportBusy || readOnly ? 0.5 : 1 }]}
-                        onPress={() => void runExport({ targetPath: entry.targetPath })}
-                      >
-                        <Text style={styles.secondaryBtnText}>重试</Text>
-                      </Pressable>
-                    </View>
-                  ))}
-              </View>
-            ) : null}
-
             {bannerError ? (
               <View style={styles.bannerError}>
                 <Text style={styles.errorText}>{bannerError}</Text>
@@ -1529,132 +1249,17 @@ export function TodoPanel({
           </View>
         }
         ListEmptyComponent={
-          archivedDoneTodos.length > 0 ? null : (
-            <View style={[styles.card, { alignItems: "center", paddingVertical: 24 }]}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: styles.fontSm }}>
-                {watch.status === "connecting" ? "正在加载任务..." : "暂无匹配的任务卡片"}
-              </Text>
-              <Text style={styles.metaText}>点击右上角「+ 新建」或使用 /todo 快速记录</Text>
-            </View>
-          )
-        }
-        ListFooterComponent={
-          archivedDoneTodos.length > 0 || doneEphemeralInProject.length > 0 ? (
-            <View style={{ gap: 8, marginTop: 4 }}>
-              {archivedDoneTodos.length > 0 ? (
-                <View style={{ gap: 8 }}>
-                  <View style={[styles.wrapRow, { justifyContent: "space-between" }]}>
-                    <Pressable
-                      accessibilityRole="button"
-                      style={[styles.secondaryBtn, styles.row, { flexShrink: 1 }]}
-                      onPress={() => setDoneExpanded((prev) => !prev)}
-                    >
-                      <Icon
-                        name={doneExpanded ? "ChevronDown" : "ChevronRight"}
-                        size={14}
-                        color={theme.colors.foreground}
-                      />
-                      <Text style={styles.secondaryBtnText}>
-                        已完成（{archivedDoneTodos.length}）
-                      </Text>
-                    </Pressable>
-                    {doneEphemeralInProject.length > 0 ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={readOnly || cleanupBusy}
-                        style={[
-                          styles.dangerBtn,
-                          { opacity: readOnly || cleanupBusy ? 0.5 : 1 },
-                        ]}
-                        onPress={() => setConfirmCleanupOpen(true)}
-                      >
-                        <Text style={styles.dangerBtnText}>
-                          清理已完成临时项（{doneEphemeralInProject.length}）
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                  {doneExpanded
-                    ? archivedDoneTodos.map((item) => (
-                        <View key={item.id}>{renderCard({ item })}</View>
-                      ))
-                    : null}
-                </View>
-              ) : (
-                <View style={[styles.row, { justifyContent: "flex-end" }]}>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={readOnly || cleanupBusy}
-                    style={[
-                      styles.dangerBtn,
-                      { opacity: readOnly || cleanupBusy ? 0.5 : 1 },
-                    ]}
-                    onPress={() => setConfirmCleanupOpen(true)}
-                  >
-                    <Text style={styles.dangerBtnText}>
-                      清理已完成临时项（{doneEphemeralInProject.length}）
-                    </Text>
-                  </Pressable>
-                </View>
-              )}
-            </View>
-          ) : null
+          <View style={[styles.card, { alignItems: "center", paddingVertical: 24 }]}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: styles.fontSm }}>
+              {watch.status === "connecting" ? "正在加载任务..." : "暂无匹配的任务卡片"}
+            </Text>
+            <Text style={styles.metaText}>点击右上角「+ 新建」或使用 /todo 快速记录</Text>
+          </View>
         }
       />
 
       <Modal
-        title="确认清理已完成临时项"
-        open={confirmCleanupOpen}
-        onOpenChange={(open) => {
-          if (!open && !cleanupBusy) setConfirmCleanupOpen(false);
-        }}
-      >
-        <Modal.Content>
-          <View style={{ gap: 10 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: styles.fontSm }}>
-              将永久删除当前项目下 {doneEphemeralInProject.length} 条状态为「已完成」且「仅插件保存」的任务。
-            </Text>
-            <Text style={styles.metaText}>
-              已导出到项目的任务（persisted）和未完成任务不会被删除。
-            </Text>
-            <View style={[styles.row, { justifyContent: "flex-end" }]}>
-              <Pressable
-                accessibilityRole="button"
-                disabled={cleanupBusy}
-                style={styles.secondaryBtn}
-                onPress={() => setConfirmCleanupOpen(false)}
-              >
-                <Text style={styles.secondaryBtnText}>取消</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                disabled={cleanupBusy || readOnly}
-                style={[
-                  styles.dangerBtn,
-                  {
-                    backgroundColor: theme.colors.statusDanger,
-                    opacity: cleanupBusy || readOnly ? 0.5 : 1,
-                  },
-                ]}
-                onPress={() => void handleCleanupDoneEphemeral()}
-              >
-                <Text
-                  style={{
-                    color: theme.colors.accentForeground,
-                    fontSize: styles.fontSm,
-                    fontWeight: "600",
-                  }}
-                >
-                  {cleanupBusy ? "清理中..." : "确认清理"}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        </Modal.Content>
-      </Modal>
-
-      <Modal
-        title={capture.mode === "create" ? "新建任务" : "挂载到已有未完成任务"}
+        title={capture.mode === "create" ? "新建任务" : "挂载到已有任务"}
         open={capture.open}
         onOpenChange={(open) => {
           if (!open) setCapture(CLOSED_CAPTURE_STATE);
@@ -1666,14 +1271,27 @@ export function TodoPanel({
               <Pressable
                 accessibilityRole="button"
                 style={[styles.chip, capture.mode === "create" ? styles.chipActive : null, { flex: 1, alignItems: "center" }]}
-                onPress={() => setCapture((prev) => ({ ...prev, mode: "create", onlyLinkedToAgent: false }))}
+                onPress={() =>
+                  setCapture((prev) => ({
+                    ...prev,
+                    mode: "create",
+                    onlyLinkedToAgent: false,
+                    selectedTodoId: null,
+                  }))
+                }
               >
                 <Text style={capture.mode === "create" ? styles.chipTextActive : styles.chipText}>新建任务</Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
                 style={[styles.chip, capture.mode === "mount" ? styles.chipActive : null, { flex: 1, alignItems: "center" }]}
-                onPress={() => setCapture((prev) => ({ ...prev, mode: "mount" }))}
+                onPress={() =>
+                  setCapture((prev) => ({
+                    ...prev,
+                    mode: "mount",
+                    selectedTodoId: null,
+                  }))
+                }
               >
                 <Text style={capture.mode === "mount" ? styles.chipTextActive : styles.chipText}>挂载已有</Text>
               </Pressable>
@@ -1757,33 +1375,89 @@ export function TodoPanel({
                   />
                   {capture.onlyLinkedToAgent ? (
                     <Text style={styles.metaText}>
-                      当前对话关联了多个未完成任务，请选择要追加的目标卡片：
+                      当前对话关联了多个任务，请选择要追加的目标卡片：
                     </Text>
                   ) : null}
-                  {unfinishedForMount.length === 0 ? (
+                  {mountCandidates.length === 0 ? (
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: styles.fontSm }}>
-                      没有可挂载的未完成任务。
+                      没有可挂载的任务。
                     </Text>
                   ) : (
-                    unfinishedForMount.map((todo) => (
+                    <>
+                      {mountCandidates.map((todo) => {
+                        const selected = capture.selectedTodoId === todo.id;
+                        const alreadyLinked = Boolean(
+                          capture.agentId && todo.anchors.some((a) => a.agentId === capture.agentId),
+                        );
+                        return (
+                          <Pressable
+                            key={todo.id}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected }}
+                            disabled={captureBusy || readOnly}
+                            onPress={() =>
+                              setCapture((prev) => ({ ...prev, selectedTodoId: todo.id }))
+                            }
+                            style={[
+                              styles.card,
+                              {
+                                borderWidth: selected ? 2 : 1,
+                                borderColor: selected ? theme.colors.accent : theme.colors.border,
+                                backgroundColor: selected
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface1,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 8,
+                              },
+                            ]}
+                          >
+                            <Icon
+                              name={selected ? "CheckSquare" : "Square"}
+                              size={15}
+                              color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
+                            />
+                            <View style={{ flex: 1, gap: 2 }}>
+                              <Text style={{ color: theme.colors.foreground, fontSize: styles.fontSm, fontWeight: "600" }}>
+                                {todo.title}
+                              </Text>
+                              <Text style={styles.metaText}>
+                                rev {todo.revision}
+                                {alreadyLinked ? " · 已关联（将追加说明）" : ""}
+                                {selected ? " · 已选中" : ""}
+                              </Text>
+                            </View>
+                          </Pressable>
+                        );
+                      })}
                       <Pressable
-                        key={todo.id}
                         accessibilityRole="button"
-                        disabled={captureBusy || readOnly}
-                        onPress={() => void submitMount(todo)}
-                        style={styles.card}
+                        disabled={captureBusy || readOnly || !selectedMountTodo || !capture.agentId}
+                        style={[
+                          styles.primaryBtn,
+                          {
+                            opacity:
+                              captureBusy || readOnly || !selectedMountTodo || !capture.agentId
+                                ? 0.5
+                                : 1,
+                          },
+                        ]}
+                        onPress={() => {
+                          if (!selectedMountTodo) return;
+                          void submitMount(selectedMountTodo);
+                        }}
                       >
-                        <Text style={{ color: theme.colors.foreground, fontSize: styles.fontSm, fontWeight: "600" }}>
-                          {todo.title}
-                        </Text>
-                        <Text style={styles.metaText}>
-                          {STATUS_LABELS[todo.status]} · rev {todo.revision}
-                          {capture.agentId && todo.anchors.some((a) => a.agentId === capture.agentId)
-                            ? " · 已关联（将追加说明）"
-                            : ""}
+                        <Text style={styles.primaryBtnText}>
+                          {captureBusy
+                            ? "挂载中..."
+                            : selectedMountTodo &&
+                                capture.agentId &&
+                                selectedMountTodo.anchors.some((a) => a.agentId === capture.agentId)
+                              ? "确认追加说明"
+                              : "确认挂载"}
                         </Text>
                       </Pressable>
-                    ))
+                    </>
                   )}
                 </>
               )}
@@ -1791,8 +1465,6 @@ export function TodoPanel({
           </View>
         </Modal.Content>
       </Modal>
-
-      {takeoverModal}
     </View>
   );
 }

@@ -1,5 +1,3 @@
-import fs from "node:fs/promises";
-import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
@@ -9,7 +7,6 @@ import {
   aiPreviewContextRpc,
   aiSyncDiffRpc,
   llmTestProfileRpc,
-  markdownExportRpc,
   projectResolveRpc,
   secretsClearKeyRpc,
   secretsMaskStatusRpc,
@@ -20,20 +17,18 @@ import {
   todosMarkReadRpc,
   todosUpdateRpc,
   todosWatchSubscription,
-  type MarkdownExportResult,
   type TodosWatchEvent,
 } from "../shared/contracts";
-import type { ContextLevel, MarkdownTarget, ProjectConfig } from "../shared/schema";
+import {
+  trimAiNewStepsToOpenLimit,
+  type AiStepItem,
+  type ContextLevel,
+} from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
 import { callLlmNewTodo, callLlmSyncDiff, testLlmProfile } from "./llm-client";
-import { exportProjectMarkdown } from "./md-export";
 import {
-  isSamePath,
-  makeExportKey,
-  normalizePathForPlatform,
   resolvePaseoDataDir,
   resolveProjectIdentity,
-  validateExportTargetPath,
   type ProjectIdentity,
 } from "./paths";
 import {
@@ -59,30 +54,34 @@ export interface RegisterServerOptions {
   fetchImpl?: typeof fetch;
   dpapiBridge?: DpapiBridge;
   nowMs?: () => number;
-  autoSyncDebounceMs?: number;
+  autoAiSyncDebounceMs?: number;
 }
 
 const DEFAULT_RECONCILE_MIN_INTERVAL_MS = 10_000;
-const DEFAULT_AUTO_SYNC_DEBOUNCE_MS = 1_000;
+const DEFAULT_AUTO_AI_SYNC_DEBOUNCE_MS = 1_500;
 
-interface PendingAutoExport {
-  timer: ReturnType<typeof setTimeout>;
-  projectKey: string;
-  targetPath: string;
-  identity: ProjectIdentity;
-  markdownTarget: MarkdownTarget;
-  markdownPath: string;
+function aiStepItemKey(item: AiStepItem): string {
+  const norm =
+    typeof item === "string"
+      ? { text: item.trim(), done: false }
+      : { text: item.text.trim(), done: item.done };
+  return JSON.stringify([norm.text, norm.done]);
 }
 
-function isMultisetSubset(selected: readonly string[], allowed: readonly string[]): boolean {
+function isStepMultisetSubset(
+  selected: readonly AiStepItem[],
+  allowed: readonly AiStepItem[],
+): boolean {
   const counts = new Map<string, number>();
   for (const item of allowed) {
-    counts.set(item, (counts.get(item) ?? 0) + 1);
+    const key = aiStepItemKey(item);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   for (const item of selected) {
-    const remaining = counts.get(item) ?? 0;
+    const key = aiStepItemKey(item);
+    const remaining = counts.get(key) ?? 0;
     if (remaining <= 0) return false;
-    counts.set(item, remaining - 1);
+    counts.set(key, remaining - 1);
   }
   return true;
 }
@@ -143,16 +142,28 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     }
   }
 
-  // In-memory hint cache of last resolved roots per projectKey for automatic export on lifecycle change.
-  const identityCache = new Map<string, ProjectIdentity>();
   const lastReconciledAtByAgent = new Map<string, number>();
   const reconcileChainsByAgent = new Map<string, Promise<void>>();
-  const pendingAutoExports = new Map<string, PendingAutoExport>();
-  const autoSyncDebounceMs = options?.autoSyncDebounceMs ?? DEFAULT_AUTO_SYNC_DEBOUNCE_MS;
+  const autoAiSyncDebounceMs = options?.autoAiSyncDebounceMs ?? DEFAULT_AUTO_AI_SYNC_DEBOUNCE_MS;
+  const pendingAutoAiSyncs = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; completedTurnId: string }
+  >();
+  const activeAutoAiSyncs = new Set<string>();
+  const rerunAutoAiSyncs = new Map<string, string>();
 
-  function cacheIdentity(identity: ProjectIdentity) {
-    if (identity.status !== "unconfirmed" && identity.projectKey) {
-      identityCache.set(identity.projectKey, identity);
+  function makeAutoSyncKey(todoId: string, agentId: string): string {
+    return `${todoId}::${agentId}`;
+  }
+
+  function clearPendingAutoAiSyncsForAgent(agentId: string): void {
+    const suffix = `::${agentId}`;
+    for (const [key, entry] of pendingAutoAiSyncs.entries()) {
+      if (key.endsWith(suffix)) {
+        clearTimeout(entry.timer);
+        pendingAutoAiSyncs.delete(key);
+        rerunAutoAiSyncs.delete(key);
+      }
     }
   }
 
@@ -209,7 +220,20 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       if (disposed) return latestStoreRevision;
       const rev = await serializeAgentReconcile(agentId, async () => {
         if (disposed) return undefined;
-        if (!store.hasUnfinishedTodoForAgent(agentId)) return undefined;
+        if (!store.hasActiveTodoForAgent(agentId)) return undefined;
+        try {
+          const ref = paseo.agents.ref(agentId);
+          if (typeof ref.refresh === "function") {
+            const refreshed = await ref.refresh();
+            if (refreshed?.agent?.archivedAt) {
+              clearPendingAutoAiSyncsForAgent(agentId);
+              const res = await store.markAgentArchived(agentId, refreshed.agent.archivedAt);
+              return res.ok ? res.storeRevision : undefined;
+            }
+          }
+        } catch {
+          // Non-fatal: continue with timeline head reconciliation if refresh is unavailable.
+        }
         const nowMs = Date.now();
         if (!options?.force) {
           const prevMs = lastReconciledAtByAgent.get(agentId);
@@ -231,9 +255,9 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
             string,
             { syncedEpoch?: string; syncedSeq?: number }
           >();
-          for (const todo of store.getUnfinishedTodosByAgentId(agentId)) {
+          for (const todo of store.getActiveTodosByAgentId(agentId)) {
             const anchor = todo.anchors.find((item) => item.agentId === agentId);
-            if (anchor) {
+            if (anchor && !anchor.archivedAt) {
               preReadCursors.set(todo.id, {
                 syncedEpoch: anchor.syncedEpoch,
                 syncedSeq: anchor.syncedSeq,
@@ -254,12 +278,12 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
           }
           if (disposed) return latestRevForAgent;
 
-          const matchedTodos = store.getUnfinishedTodosByAgentId(agentId);
+          const matchedTodos = store.getActiveTodosByAgentId(agentId);
           const agentUpdates: AnchorActivityUpdate[] = [];
           let cursorDrifted = false;
           for (const todo of matchedTodos) {
             const anchor = todo.anchors.find((item) => item.agentId === agentId);
-            if (!anchor) continue;
+            if (!anchor || anchor.archivedAt) continue;
             const preCursor = preReadCursors.get(todo.id);
             if (
               !preCursor ||
@@ -331,17 +355,32 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     return latestStoreRevision;
   }
 
-  function getProjectConfig(projectKey: string): ProjectConfig {
-    if (latestSettings?.status === "ready") {
-      const cfg = latestSettings.values.projectConfigs[projectKey];
-      if (cfg) return cfg;
+  // Read-only liveness check safe to run inside Store's serial beforeCommit hook (never writes to store).
+  async function checkAgentArchivedLive(
+    paseo: PaseoApi,
+    agentId: string,
+  ): Promise<{ ok: true } | { ok: false; code: "validation"; message: string }> {
+    try {
+      const ref = paseo.agents.ref(agentId);
+      if (typeof ref.refresh !== "function") {
+        return { ok: true };
+      }
+      const refreshed = await ref.refresh();
+      if (refreshed?.agent?.archivedAt) {
+        return {
+          ok: false,
+          code: "validation",
+          message: "无法关联已归档的对话。",
+        };
+      }
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "validation",
+        message: `校验对话归档状态失败：${error instanceof Error ? error.message : String(error)}`,
+      };
     }
-    return {
-      projectKey,
-      markdownTarget: "main_repo",
-      markdownPath: "todolist.md",
-      autoSyncMarkdown: false,
-    };
   }
 
   async function resolveWorkspaceCwd(paseo: PaseoApi, workspaceId: string): Promise<string | null> {
@@ -376,7 +415,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       };
     }
     const identity = await resolveProjectIdentity(cwd);
-    cacheIdentity(identity);
     return identity;
   }
 
@@ -384,7 +422,15 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     paseo: PaseoApi,
     agentId: string,
   ): Promise<
-    | { ok: true; agentId: string; workspaceId?: string; cwd: string; title?: string; identity: ProjectIdentity }
+    | {
+        ok: true;
+        agentId: string;
+        workspaceId?: string;
+        cwd: string;
+        title?: string;
+        archivedAt: string | null;
+        identity: ProjectIdentity;
+      }
     | { ok: false; code: "unconfirmed_project" | "agent_mismatch"; message: string }
   > {
     try {
@@ -396,8 +442,10 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
           message: `Agent "${agentId}" was not found on this host.`,
         };
       }
+      if (refreshed.agent.archivedAt) {
+        await store.markAgentArchived(refreshed.agent.id, refreshed.agent.archivedAt);
+      }
       const identity = await resolveProjectIdentity(refreshed.agent.cwd);
-      cacheIdentity(identity);
       if (identity.status === "unconfirmed") {
         return {
           ok: false,
@@ -411,6 +459,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         workspaceId: refreshed.agent.workspaceId,
         cwd: refreshed.agent.cwd,
         title: refreshed.agent.title ?? undefined,
+        archivedAt: refreshed.agent.archivedAt ?? null,
         identity,
       };
     } catch (error) {
@@ -422,388 +471,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         }`,
       };
     }
-  }
-
-  type ConfiguredTargetResolution =
-    | { status: "resolved"; targetPath: string }
-    | { status: "unconfirmed" }
-    | {
-        status: "error";
-        code: "bare_main_repo_disallowed" | "invalid_path" | "symlink_rejected";
-        message: string;
-      };
-
-  async function resolveConfiguredTargetPath(
-    projectKey: string,
-    identity: ProjectIdentity | undefined,
-  ): Promise<ConfiguredTargetResolution> {
-    if (!identity || identity.status === "unconfirmed") {
-      return { status: "unconfirmed" };
-    }
-    const cfg = getProjectConfig(projectKey);
-    if (cfg.markdownTarget === "main_repo" && !identity.mainWorktreeRoot) {
-      return {
-        status: "error",
-        code: "bare_main_repo_disallowed",
-        message: identity.isBareRepo
-          ? "当前仓库为主仓 Bare 仓，禁止使用 main_repo 导出；请先在插件设置中切换为 workspace_cwd。"
-          : "当前目录不存在主仓工作树根目录，请先在插件设置中切换为 workspace_cwd。",
-      };
-    }
-    const baseDir =
-      cfg.markdownTarget === "main_repo" ? identity.mainWorktreeRoot! : identity.workspaceRoot;
-    const validated = await validateExportTargetPath({
-      baseDir,
-      expectedBaseDir: baseDir,
-      markdownPath: cfg.markdownPath,
-      gitCommonDir: identity.gitCommonDir,
-      gitDir: identity.gitDir,
-      dataDir,
-    });
-    if (!validated.ok) {
-      return {
-        status: "error",
-        code: validated.code,
-        message: validated.message,
-      };
-    }
-    return { status: "resolved", targetPath: validated.targetPath };
-  }
-
-  async function executeSingleExport(options: {
-    projectKey: string;
-    identity: ProjectIdentity;
-    markdownTarget: MarkdownTarget;
-    markdownPath: string;
-    confirmTakeover?: boolean;
-    expectedFileSha256?: string;
-  }): Promise<MarkdownExportResult> {
-    // P0 #6: Never write or clear Markdown on disk while Store is in read-only protection mode.
-    if (store.isReadOnly()) {
-      return {
-        ok: false,
-        code: "readonly",
-        projectKey: options.projectKey,
-        message:
-          store.getHealth().message ||
-          "Store is in read-only protection mode; Markdown export is disabled to prevent data loss.",
-      };
-    }
-
-    const todosForProject = store.getTodosForProject(options.projectKey);
-    const baseDir =
-      options.markdownTarget === "main_repo"
-        ? options.identity.mainWorktreeRoot
-        : options.identity.workspaceRoot;
-    const previewTarget = baseDir
-      ? await validateExportTargetPath({
-          baseDir,
-          expectedBaseDir: baseDir,
-          markdownPath: options.markdownPath,
-          gitCommonDir: options.identity.gitCommonDir,
-          gitDir: options.identity.gitDir,
-          dataDir,
-        })
-      : null;
-
-    const existingExportState = previewTarget?.ok
-      ? store.getExportState(options.projectKey, previewTarget.targetPath)
-      : undefined;
-
-    const outcome = await exportProjectMarkdown({
-      projectKey: options.projectKey,
-      identity: options.identity,
-      markdownTarget: options.markdownTarget,
-      markdownPath: options.markdownPath,
-      todosForProject,
-      existingExportState,
-      confirmTakeover: options.confirmTakeover,
-      expectedFileSha256: options.expectedFileSha256,
-      dataDir,
-    });
-
-    if (outcome.ok) {
-      const recorded = await store.recordExportResult({
-        projectKey: options.projectKey,
-        targetPath: outcome.targetPath,
-        ok: true,
-        desiredSetHash: outcome.desiredSetHash,
-        exportedSetHash: outcome.desiredSetHash,
-      });
-      if (!recorded.ok) {
-        return {
-          ok: false,
-          code: "readonly",
-          projectKey: options.projectKey,
-          targetPath: outcome.targetPath,
-          message: recorded.message,
-        };
-      }
-      return {
-        ok: true,
-        projectKey: options.projectKey,
-        targetPath: outcome.targetPath,
-        action: outcome.action,
-        fileSha256: outcome.fileSha256,
-        storeRevision: recorded.storeRevision,
-        exportState: recorded.exportState,
-      };
-    }
-
-    if (outcome.targetPath) {
-      const recorded = await store.recordExportResult({
-        projectKey: options.projectKey,
-        targetPath: outcome.targetPath,
-        ok: false,
-        desiredSetHash: outcome.desiredSetHash,
-        error: outcome.message,
-      });
-      return {
-        ok: false,
-        code: outcome.code,
-        projectKey: options.projectKey,
-        targetPath: outcome.targetPath,
-        ...(outcome.expectedFileSha256 ? { expectedFileSha256: outcome.expectedFileSha256 } : {}),
-        message: outcome.message,
-        ...(recorded.ok
-          ? { storeRevision: recorded.storeRevision, exportState: recorded.exportState }
-          : {}),
-      };
-    }
-
-    return {
-      ok: false,
-      code: outcome.code,
-      projectKey: options.projectKey,
-      message: outcome.message,
-    };
-  }
-
-  // P0 #5: Match raw targetPath against a known root WITHOUT dereferencing relative segments below root,
-  // so symlinks/junctions inside the workspace remain visible to lstat in validateExportTargetPath.
-  async function extractRawRelativeUnderRoot(
-    rawTargetPath: string,
-    candidateRoot: string,
-  ): Promise<string | null> {
-    const normalizedRaw = normalizePathForPlatform(path.resolve(rawTargetPath));
-    const normalizedRoot = normalizePathForPlatform(candidateRoot);
-    const prefix = normalizedRoot.endsWith("/") ? normalizedRoot : `${normalizedRoot}/`;
-    const rawCmp = process.platform === "win32" ? normalizedRaw.toLowerCase() : normalizedRaw;
-    const prefixCmp = process.platform === "win32" ? prefix.toLowerCase() : prefix;
-    if (rawCmp.startsWith(prefixCmp)) {
-      const rel = normalizedRaw.slice(prefix.length);
-      return rel.length > 0 ? rel : null;
-    }
-
-    // Handle Windows 8.3 short paths (e.g. ADMINI~1) ONLY on the root ancestor prefix, never on child segments.
-    const rawHasLeadingSlash = normalizedRaw.startsWith("/");
-    const rootHasLeadingSlash = normalizedRoot.startsWith("/");
-    if (rawHasLeadingSlash !== rootHasLeadingSlash) return null;
-    const rawParts = normalizedRaw.split("/").filter(Boolean);
-    const rootParts = normalizedRoot.split("/").filter(Boolean);
-    if (rawParts.length <= rootParts.length) return null;
-
-    const rawRootPrefix = `${rawHasLeadingSlash ? "/" : ""}${rawParts.slice(0, rootParts.length).join("/")}`;
-    try {
-      const realPrefix = normalizePathForPlatform(await fs.realpath(rawRootPrefix));
-      if (isSamePath(realPrefix, normalizedRoot)) {
-        const rel = rawParts.slice(rootParts.length).join("/");
-        return rel.length > 0 ? rel : null;
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-
-  async function deriveExportSpecForTarget(
-    projectKey: string,
-    targetPath: string,
-    hintIdentity?: ProjectIdentity,
-  ): Promise<{ identity: ProjectIdentity; markdownTarget: MarkdownTarget; markdownPath: string } | null> {
-    const candidates: Array<{ identity: ProjectIdentity; target: MarkdownTarget; baseDir: string }> = [];
-
-    const addCandidate = (id: ProjectIdentity | undefined) => {
-      if (!id || id.status === "unconfirmed" || id.projectKey !== projectKey) return;
-      if (id.mainWorktreeRoot) {
-        candidates.push({ identity: id, target: "main_repo", baseDir: id.mainWorktreeRoot });
-      }
-      candidates.push({ identity: id, target: "workspace_cwd", baseDir: id.workspaceRoot });
-    };
-
-    addCandidate(hintIdentity);
-    addCandidate(identityCache.get(projectKey));
-
-    for (const candidate of candidates) {
-      const rel = await extractRawRelativeUnderRoot(targetPath, candidate.baseDir);
-      if (rel) {
-        return {
-          identity: candidate.identity,
-          markdownTarget: candidate.target,
-          markdownPath: rel,
-        };
-      }
-    }
-
-    // Fallback when targetPath comes from persisted projectExports after daemon restart.
-    // Walk up raw parents (refusing to resolve child symlinks/junctions) until an existing workspace root is found.
-    let probeDir = path.dirname(path.resolve(targetPath));
-    let probed: ProjectIdentity | null = null;
-    for (let depth = 0; depth < 8; depth += 1) {
-      let skipDir = false;
-      try {
-        const st = await fs.lstat(probeDir);
-        if (st.isSymbolicLink()) skipDir = true;
-      } catch {
-        skipDir = true;
-      }
-      if (!skipDir) {
-        const candidate = await resolveProjectIdentity(probeDir);
-        if (candidate.status !== "unconfirmed" && candidate.projectKey === projectKey) {
-          probed = candidate;
-          break;
-        }
-      }
-      const nextParent = path.dirname(probeDir);
-      if (nextParent === probeDir) break;
-      probeDir = nextParent;
-    }
-    if (probed && probed.projectKey === projectKey) {
-      cacheIdentity(probed);
-      const isMain = probed.mainWorktreeRoot !== null && isSamePath(probed.mainWorktreeRoot, probed.workspaceRoot);
-      const base = isMain ? (probed.mainWorktreeRoot as string) : probed.workspaceRoot;
-      const rel = await extractRawRelativeUnderRoot(targetPath, base);
-      if (rel) {
-        return {
-          identity: probed,
-          markdownTarget: isMain ? "main_repo" : "workspace_cwd",
-          markdownPath: rel,
-        };
-      }
-    }
-
-    return null;
-  }
-
-  async function triggerExportsForTargets(
-    projectKey: string,
-    targetPaths: readonly string[],
-    hintIdentity?: ProjectIdentity,
-  ): Promise<MarkdownExportResult[]> {
-    const results: MarkdownExportResult[] = [];
-    for (const targetPath of targetPaths) {
-      const spec = await deriveExportSpecForTarget(projectKey, targetPath, hintIdentity);
-      if (!spec) {
-        results.push({
-          ok: false,
-          code: "unconfirmed_project",
-          projectKey,
-          targetPath,
-          message: `Cannot locate workspace root for target "${targetPath}" to run export. Open the workspace and retry.`,
-        });
-        continue;
-      }
-      results.push(
-        await executeSingleExport({
-          projectKey,
-          identity: spec.identity,
-          markdownTarget: spec.markdownTarget,
-          markdownPath: spec.markdownPath,
-        }),
-      );
-    }
-    return results;
-  }
-
-  async function scheduleAutoExports(
-    projectKey: string,
-    targetPaths: readonly string[],
-    hintIdentity?: ProjectIdentity,
-  ): Promise<void> {
-    if (disposed || targetPaths.length === 0) return;
-    if (!getProjectConfig(projectKey).autoSyncMarkdown) return;
-
-    for (const rawTargetPath of targetPaths) {
-      const normalizedTarget = normalizePathForPlatform(rawTargetPath);
-      const key = makeExportKey(projectKey, normalizedTarget);
-      const existing = pendingAutoExports.get(key);
-
-      let lockedSpec: {
-        identity: ProjectIdentity;
-        markdownTarget: MarkdownTarget;
-        markdownPath: string;
-      } | null;
-
-      if (existing) {
-        lockedSpec = {
-          identity: existing.identity,
-          markdownTarget: existing.markdownTarget,
-          markdownPath: existing.markdownPath,
-        };
-      } else {
-        lockedSpec = await deriveExportSpecForTarget(projectKey, normalizedTarget, hintIdentity);
-      }
-
-      if (disposed) return;
-      if (!lockedSpec) {
-        console.error("[todoflow] auto-sync skipped: unable to lock target root", {
-          projectKey,
-          targetPath: normalizedTarget,
-        });
-        continue;
-      }
-
-      // P1 #16: Re-check pendingAutoExports AFTER await so concurrent first-enqueue calls coalesce cleanly.
-      const latestExisting = pendingAutoExports.get(key);
-      if (latestExisting) {
-        clearTimeout(latestExisting.timer);
-      }
-      const spec = latestExisting
-        ? {
-            identity: latestExisting.identity,
-            markdownTarget: latestExisting.markdownTarget,
-            markdownPath: latestExisting.markdownPath,
-          }
-        : lockedSpec;
-
-      const timer = setTimeout(() => {
-        if (pendingAutoExports.get(key)?.timer === timer) {
-          pendingAutoExports.delete(key);
-        }
-        if (disposed) return;
-        void executeSingleExport({
-          projectKey,
-          identity: spec.identity,
-          markdownTarget: spec.markdownTarget,
-          markdownPath: spec.markdownPath,
-        }).catch((err: unknown) => {
-          console.error("[todoflow] debounced auto-sync failed", {
-            projectKey,
-            targetPath: normalizedTarget,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        });
-      }, autoSyncDebounceMs);
-
-      pendingAutoExports.set(key, {
-        timer,
-        projectKey,
-        targetPath: normalizedTarget,
-        identity: spec.identity,
-        markdownTarget: spec.markdownTarget,
-        markdownPath: spec.markdownPath,
-      });
-    }
-  }
-
-  // P1 #15: Always resolve the currently configured target path so config changes (e.g. new markdownPath)
-  // are added even when older projectExports records already exist for the project.
-  async function resolveCurrentAutoSyncTarget(
-    projectKey: string,
-    identityHint: ProjectIdentity | undefined,
-  ): Promise<string | undefined> {
-    const res = await resolveConfiguredTargetPath(projectKey, identityHint);
-    return res.status === "resolved" ? res.targetPath : undefined;
   }
 
   // Must remain async and explicitly return cleanup bound to signal to stay open in Paseo 0.21.4+.
@@ -846,9 +513,9 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       throw err;
     }
 
-    const unfinishedAgentIds = store.getUnfinishedAgentIds();
-    if (unfinishedAgentIds.length > 0 && !disposed) {
-      void reconcileAgentAnchors(context.paseo, unfinishedAgentIds, {
+    const activeAgentIds = store.getActiveAgentIds();
+    if (activeAgentIds.length > 0 && !disposed) {
+      void reconcileAgentAnchors(context.paseo, activeAgentIds, {
         minIntervalMs: DEFAULT_RECONCILE_MIN_INTERVAL_MS,
       }).catch((err: unknown) => {
         console.error("[todoflow] watch reconnect reconcile failed", err);
@@ -946,6 +613,13 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         if (!verified.ok) {
           return { ok: false as const, code: "agent_mismatch" as const, message: verified.message };
         }
+        if (verified.archivedAt) {
+          return {
+            ok: false as const,
+            code: "validation" as const,
+            message: "无法关联已归档的对话。",
+          };
+        }
         if (resolvedProjectKey && resolvedProjectKey !== verified.identity.projectKey) {
           return {
             ok: false as const,
@@ -985,36 +659,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         return { ok: false as const, code: "validation" as const, message: "projectKey is required." };
       }
 
-      const identityHint = resolvedIdentity ?? identityCache.get(resolvedProjectKey);
-      const configuredTargetRes =
-        input.lifecycle === "persisted"
-          ? await resolveConfiguredTargetPath(resolvedProjectKey, identityHint)
-          : ({ status: "unconfirmed" } as const);
-
-      // P1 #17: Reject persisted creation when configured target is explicitly invalid/disallowed,
-      // or when project root is unconfirmed and no historical export target exists yet.
-      if (configuredTargetRes.status === "error") {
-        return {
-          ok: false as const,
-          code: "validation" as const,
-          message: configuredTargetRes.message,
-        };
-      }
-      if (
-        input.lifecycle === "persisted" &&
-        configuredTargetRes.status === "unconfirmed" &&
-        store.getExportStatesForProject(resolvedProjectKey).length === 0
-      ) {
-        return {
-          ok: false as const,
-          code: "validation" as const,
-          message:
-            "尚未确认该项目的本地工作区根目录，无法首次沉淀导出；请先打开该项目对应的工作区后再沉淀。",
-        };
-      }
-      const configuredTarget =
-        configuredTargetRes.status === "resolved" ? configuredTargetRes.targetPath : undefined;
-
       let initialAnchor:
         | {
             agentId: string;
@@ -1036,19 +680,25 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       const activeDraft = claimedDraft;
       const created = await store.createTodo({
         projectKey: resolvedProjectKey,
-        projectName: resolvedProjectName || identityHint?.projectName || resolvedProjectKey,
+        projectName: resolvedProjectName || resolvedIdentity?.projectName || resolvedProjectKey,
         title: input.title,
-        status: input.status,
         progressNote: input.progressNote,
         nextSteps: input.nextSteps,
-        lifecycle: input.lifecycle,
         tags: input.tags,
         anchor: initialAnchor,
-        ensureTargetPaths: configuredTarget ? [configuredTarget] : undefined,
-        // P1 #11: Verify draft history range inside Store's serial commit critical section.
-        ...(activeDraft
+        // Check live archive status inside Store's serial commit queue (both manual & AI draft create)
+        // and verify draft history range when applicable.
+        ...(initialAnchor?.agentId || activeDraft
           ? {
               beforeCommit: async () => {
+                const targetAgentId = activeDraft?.anchorAgentId ?? initialAnchor!.agentId;
+                const archiveCheck = await checkAgentArchivedLive(paseo, targetAgentId);
+                if (!archiveCheck.ok) {
+                  return archiveCheck;
+                }
+                if (!activeDraft) {
+                  return { ok: true as const };
+                }
                 let head;
                 try {
                   head = await readTimelineHead(paseo, activeDraft.anchorAgentId);
@@ -1124,25 +774,10 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         draftDeleted = true;
       }
 
-      let exportResult: MarkdownExportResult | undefined;
-      if (created.todo.lifecycle === "persisted" && created.pendingTargetPaths.length > 0) {
-        if (getProjectConfig(created.todo.projectKey).autoSyncMarkdown) {
-          await scheduleAutoExports(created.todo.projectKey, created.pendingTargetPaths, identityHint);
-        } else {
-          const results = await triggerExportsForTargets(
-            created.todo.projectKey,
-            created.pendingTargetPaths,
-            identityHint,
-          );
-          exportResult = results[0];
-        }
-      }
-
       return {
         ok: true as const,
         todo: created.todo,
         storeRevision: created.storeRevision,
-        ...(exportResult ? { exportResult } : {}),
       };
     } finally {
       if (claimedDraft && !draftDeleted) {
@@ -1172,11 +807,14 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     }
 
     const alreadyLinked = existing.anchors.some((a) => a.agentId === verified.agentId);
+    if (!alreadyLinked && verified.archivedAt) {
+      return {
+        ok: false as const,
+        code: "validation" as const,
+        message: "无法关联已归档的对话。",
+      };
+    }
     const baseline = alreadyLinked ? {} : await tryReadInitialBaseline(paseo, verified.agentId);
-    const ensureTarget =
-      existing.lifecycle === "persisted" && getProjectConfig(existing.projectKey).autoSyncMarkdown
-        ? await resolveCurrentAutoSyncTarget(existing.projectKey, verified.identity)
-        : undefined;
 
     const linked = await store.linkAgent({
       todoId: input.todoId,
@@ -1187,19 +825,13 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       chatTitle: input.chatTitle ?? verified.title,
       appendNote: input.appendNote,
       ...baseline,
-      ...(ensureTarget ? { ensureTargetPaths: [ensureTarget] } : {}),
+      ...(!alreadyLinked
+        ? { beforeCommit: () => checkAgentArchivedLive(paseo, verified.agentId) }
+        : {}),
     });
 
     if (!linked.ok) {
       return linked;
-    }
-
-    if (
-      linked.todo.lifecycle === "persisted" &&
-      linked.pendingTargetPaths.length > 0 &&
-      getProjectConfig(linked.todo.projectKey).autoSyncMarkdown
-    ) {
-      await scheduleAutoExports(linked.todo.projectKey, linked.pendingTargetPaths, verified.identity);
     }
 
     return {
@@ -1210,7 +842,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     };
   });
 
-  server.handle(todosUpdateRpc, async (input, { paseo }) => {
+  server.handle(todosUpdateRpc, async (input) => {
     await initPromise;
     await settingsReadyPromise;
     const existing = store.getTodo(input.id);
@@ -1218,123 +850,24 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       return { ok: false as const, code: "not_found" as const, message: `Todo "${input.id}" was not found.` };
     }
 
-    let identityHint = identityCache.get(existing.projectKey);
-    if (input.workspaceId) {
-      const wsIdentity = await resolveIdentityFromRequest(paseo, { workspaceId: input.workspaceId });
-      if (wsIdentity.status !== "unconfirmed" && wsIdentity.projectKey === existing.projectKey) {
-        identityHint = wsIdentity;
-      }
-    }
-
-    const lifecycleWillChange =
-      input.lifecycle !== undefined && input.lifecycle !== existing.lifecycle;
-    const autoSyncEnabled = getProjectConfig(existing.projectKey).autoSyncMarkdown;
-    const configuredTargetRes = lifecycleWillChange
-      ? await resolveConfiguredTargetPath(existing.projectKey, identityHint)
-      : autoSyncEnabled && existing.lifecycle === "persisted"
-        ? await resolveConfiguredTargetPath(existing.projectKey, identityHint)
-        : ({ status: "unconfirmed" } as const);
-
-    // P1 #17: Refuse promoting to persisted if the configured export target is explicitly invalid/disallowed,
-    // or if project root is unconfirmed and no historical export target exists yet.
-    if (lifecycleWillChange && input.lifecycle === "persisted") {
-      if (configuredTargetRes.status === "error") {
-        return {
-          ok: false as const,
-          code: "validation" as const,
-          message: configuredTargetRes.message,
-        };
-      }
-      if (
-        configuredTargetRes.status === "unconfirmed" &&
-        store.getExportStatesForProject(existing.projectKey).length === 0
-      ) {
-        return {
-          ok: false as const,
-          code: "validation" as const,
-          message:
-            "尚未确认该项目的本地工作区根目录，无法首次沉淀导出；请先打开该项目对应的工作区后再沉淀。",
-        };
-      }
-    }
-
-    const configuredTarget =
-      configuredTargetRes.status === "resolved" ? configuredTargetRes.targetPath : undefined;
-
     const updated = await store.updateTodo({
       id: input.id,
       expectedRevision: input.expectedRevision,
       title: input.title,
-      status: input.status,
       progressNote: input.progressNote,
       nextSteps: input.nextSteps,
-      lifecycle: input.lifecycle,
       tags: input.tags,
       removeAnchorAgentIds: input.removeAnchorAgentIds,
-      ensureTargetPaths: configuredTarget ? [configuredTarget] : undefined,
     });
 
     if (!updated.ok) {
       return updated;
     }
 
-    let exportResults: MarkdownExportResult[] | undefined;
-    if (updated.pendingTargetPaths.length > 0) {
-      if (autoSyncEnabled && (updated.lifecycleChanged || updated.todo.lifecycle === "persisted")) {
-        await scheduleAutoExports(
-          updated.todo.projectKey,
-          updated.pendingTargetPaths,
-          identityHint,
-        );
-      } else if (updated.lifecycleChanged) {
-        exportResults = await triggerExportsForTargets(
-          updated.todo.projectKey,
-          updated.pendingTargetPaths,
-          identityHint,
-        );
-      }
-    }
-
-    // P0 #7: Always bind the response todo to THIS transaction's committed business revision.
-    // Reconcile only merges server-owned activity flags; never leak a later concurrent client's revision!
-    const responseTodo = structuredClone(updated.todo);
-    let latestStoreRevision = updated.storeRevision;
-    if (
-      existing.status === "done" &&
-      updated.todo.status !== "done" &&
-      updated.todo.anchors.length > 0
-    ) {
-      const reconciledRevision = await reconcileAgentAnchors(
-        paseo,
-        updated.todo.anchors.map((a) => a.agentId),
-        { force: true },
-      );
-      if (reconciledRevision !== undefined) {
-        latestStoreRevision = reconciledRevision;
-        const freshAfterReconcile = store.getTodo(updated.todo.id);
-        if (freshAfterReconcile) {
-          for (const respAnchor of responseTodo.anchors) {
-            const freshAnchor = freshAfterReconcile.anchors.find(
-              (a) => a.agentId === respAnchor.agentId,
-            );
-            if (
-              freshAnchor &&
-              freshAnchor.syncedEpoch === respAnchor.syncedEpoch &&
-              freshAnchor.syncedSeq === respAnchor.syncedSeq
-            ) {
-              respAnchor.hasUnsyncedActivity = freshAnchor.hasUnsyncedActivity;
-              respAnchor.needsResync = freshAnchor.needsResync;
-            }
-          }
-        }
-      }
-    }
-
     return {
       ok: true as const,
-      todo: responseTodo,
-      storeRevision: latestStoreRevision,
-      ...(exportResults ? { exportResults } : {}),
+      todo: updated.todo,
+      storeRevision: updated.storeRevision,
     };
   });
 
@@ -1353,184 +886,71 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     });
   });
 
-  server.handle(todosDeleteRpc, async (input, { paseo }) => {
+  server.handle(todosDeleteRpc, async (input) => {
     await initPromise;
     await settingsReadyPromise;
-    const existing = store.getTodo(input.id);
-    if (!existing) {
-      return { ok: false as const, code: "not_found" as const, message: `Todo "${input.id}" was not found.` };
-    }
-
-    let identityHint = identityCache.get(existing.projectKey);
-    if (input.workspaceId) {
-      const wsIdentity = await resolveIdentityFromRequest(paseo, { workspaceId: input.workspaceId });
-      if (wsIdentity.status !== "unconfirmed" && wsIdentity.projectKey === existing.projectKey) {
-        identityHint = wsIdentity;
-      }
-    }
-
-    const configuredTargetRes =
-      existing.lifecycle === "persisted"
-        ? await resolveConfiguredTargetPath(existing.projectKey, identityHint)
-        : ({ status: "unconfirmed" } as const);
-    const configuredTarget =
-      configuredTargetRes.status === "resolved" ? configuredTargetRes.targetPath : undefined;
-
     const deleted = await store.deleteTodo({
       id: input.id,
       expectedRevision: input.expectedRevision,
-      ensureTargetPaths: configuredTarget ? [configuredTarget] : undefined,
     });
 
     if (!deleted.ok) {
       return deleted;
     }
 
-    let exportResults: MarkdownExportResult[] = [];
-    if (deleted.wasPersisted && deleted.pendingTargetPaths.length > 0) {
-      if (getProjectConfig(deleted.deletedProjectKey).autoSyncMarkdown) {
-        await scheduleAutoExports(
-          deleted.deletedProjectKey,
-          deleted.pendingTargetPaths,
-          identityHint,
-        );
-      } else {
-        exportResults = await triggerExportsForTargets(
-          deleted.deletedProjectKey,
-          deleted.pendingTargetPaths,
-          identityHint,
-        );
-      }
-    }
-
     return {
       ok: true as const,
       deletedId: deleted.deletedId,
       storeRevision: deleted.storeRevision,
-      exportResults,
     };
   });
 
-  server.handle(markdownExportRpc, async (input, { paseo }) => {
-    await initPromise;
-    await settingsReadyPromise;
-    const cfg = getProjectConfig(input.projectKey);
-
-    if (input.targetPath?.trim()) {
-      let hintIdentity = identityCache.get(input.projectKey);
-      if (input.workspaceId) {
-        const wsIdentity = await resolveIdentityFromRequest(paseo, { workspaceId: input.workspaceId });
-        if (wsIdentity.status !== "unconfirmed" && wsIdentity.projectKey === input.projectKey) {
-          hintIdentity = wsIdentity;
-        }
-      } else if (input.workspaceRoot) {
-        const probed = await resolveProjectIdentity(input.workspaceRoot);
-        cacheIdentity(probed);
-        if (probed.status !== "unconfirmed" && probed.projectKey === input.projectKey) {
-          hintIdentity = probed;
-        }
-      }
-      const spec = await deriveExportSpecForTarget(
-        input.projectKey,
-        input.targetPath.trim(),
-        hintIdentity,
-      );
-      if (!spec) {
-        return {
-          ok: false as const,
-          code: "unconfirmed_project" as const,
-          projectKey: input.projectKey,
-          targetPath: normalizePathForPlatform(input.targetPath.trim()),
-          message: `Cannot locate workspace root for target "${input.targetPath.trim()}" to run export.`,
-        };
-      }
-      return executeSingleExport({
-        projectKey: input.projectKey,
-        identity: spec.identity,
-        markdownTarget: spec.markdownTarget,
-        markdownPath: spec.markdownPath,
-        confirmTakeover: input.confirmTakeover,
-        expectedFileSha256: input.expectedFileSha256,
-      });
-    }
-
-    const markdownTarget = input.markdownTarget ?? cfg.markdownTarget;
-    const markdownPath = input.markdownPath ?? cfg.markdownPath;
-
-    let identity: ProjectIdentity | undefined;
-    if (input.workspaceId) {
-      const wsIdentity = await resolveIdentityFromRequest(paseo, { workspaceId: input.workspaceId });
-      if (wsIdentity.status === "unconfirmed") {
-        return {
-          ok: false as const,
-          code: "unconfirmed_project" as const,
-          projectKey: input.projectKey,
-          message: wsIdentity.note || "Unable to resolve workspace identity for export.",
-        };
-      }
-      if (wsIdentity.projectKey !== input.projectKey) {
-        return {
-          ok: false as const,
-          code: "unconfirmed_project" as const,
-          projectKey: input.projectKey,
-          message: "Resolved workspace belongs to a different projectKey.",
-        };
-      }
-      identity = wsIdentity;
-    } else if (input.workspaceRoot) {
-      const probed = await resolveProjectIdentity(input.workspaceRoot);
-      cacheIdentity(probed);
-      if (probed.status === "unconfirmed") {
-        return {
-          ok: false as const,
-          code: "unconfirmed_project" as const,
-          projectKey: input.projectKey,
-          message: probed.note || "Unable to confirm project identity for export.",
-        };
-      }
-      if (probed.projectKey !== input.projectKey) {
-        return {
-          ok: false as const,
-          code: "unconfirmed_project" as const,
-          projectKey: input.projectKey,
-          message: "Specified workspaceRoot belongs to a different projectKey.",
-        };
-      }
-      identity = probed;
-    } else {
-      identity = identityCache.get(input.projectKey);
-    }
-
-    if (!identity) {
-      return {
-        ok: false as const,
-        code: "unconfirmed_project" as const,
-        projectKey: input.projectKey,
-        message: "Open a workspace for this project or supply workspaceRoot before exporting.",
-      };
-    }
-
-    return executeSingleExport({
-      projectKey: input.projectKey,
-      identity,
-      markdownTarget,
-      markdownPath,
-      confirmTakeover: input.confirmTakeover,
-      expectedFileSha256: input.expectedFileSha256,
-    });
-  });
-
-  const stopTurnHook = server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+  const stopTurnHook = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
     if (disposed) return;
     try {
       await initPromise;
-      if (!store.hasUnfinishedTodoForAgent(agent.id)) return;
+      if (!store.hasActiveTodoForAgent(agent.id)) return;
       await reconcileAgentAnchors(paseo, [agent.id], {
         force: true,
         outcomeKind: outcome.kind,
       });
+
+      const completedTurnId = typeof turnId === "string" ? turnId.trim() : "";
+      if (outcome.kind !== "completed" || !completedTurnId || disposed || store.isReadOnly()) {
+        return;
+      }
+      const currentSettings = await getFreshSettings();
+      if (
+        disposed ||
+        !currentSettings ||
+        currentSettings.status !== "ready" ||
+        !currentSettings.values.autoSyncOnTurn
+      ) {
+        return;
+      }
+
+      const activeTodos = store.getActiveTodosByAgentId(agent.id);
+      for (const todo of activeTodos) {
+        const anchor = todo.anchors.find((item) => item.agentId === agent.id);
+        if (!anchor || anchor.archivedAt || anchor.needsResync || !anchor.syncedEpoch) continue;
+        scheduleAutoAiSync(paseo, todo.id, agent.id, completedTurnId);
+      }
     } catch (err) {
       console.error("[todoflow] agent.turn.after hook failed", {
+        agentId: agent.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  const stopArchiveHook = server.addHook("agent.archive.after", async ({ agent, archivedAt }) => {
+    if (disposed) return;
+    try {
+      await initPromise;
+      clearPendingAutoAiSyncsForAgent(agent.id);
+      await store.markAgentArchived(agent.id, archivedAt);
+    } catch (err) {
+      console.error("[todoflow] agent.archive.after hook failed", {
         agentId: agent.id,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1655,7 +1075,19 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     });
   });
 
-  server.handle(aiPreviewContextRpc, async (input, { paseo }) => {
+  async function buildPreviewSnapshot(
+    input: {
+      mode: "new" | "sync";
+      projectKey: string;
+      agentId: string;
+      todoId?: string;
+      profileId?: string;
+      contextLevel?: ContextLevel;
+      historyScope?: "recent" | "segment" | "all";
+      stopAfterTurnId?: string;
+    },
+    paseo: PaseoApi,
+  ) {
     await initPromise;
 
     const currentSettings = await getFreshSettings();
@@ -1721,6 +1153,13 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
           message: `会话 "${verifiedAgent.agentId}" 未关联到该任务。`,
         };
       }
+      if (targetAnchor.archivedAt || verifiedAgent.archivedAt) {
+        return {
+          ok: false as const,
+          code: "validation" as const,
+          message: "该关联对话已归档，不再支持同步。",
+        };
+      }
     }
 
     // Cloud/non-private profiles default to L1; loopback/private profiles default to L2.
@@ -1741,7 +1180,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
             projectName: verifiedAgent.identity.projectName,
             currentTodo: {
               title: currentTodo!.title,
-              status: currentTodo!.status,
               progressNote: currentTodo!.progressNote,
               nextSteps: currentTodo!.nextSteps,
             },
@@ -1766,6 +1204,13 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     }
     const collectMode =
       input.mode === "sync" && targetAnchor?.syncedEpoch ? "incremental" : "initial";
+    if (input.stopAfterTurnId && collectMode !== "incremental") {
+      return {
+        ok: false as const,
+        code: "no_new_turns" as const,
+        message: "当前任务尚未建立同步基线，已跳过后台自动同步。",
+      };
+    }
     // A sync without a baseline also uses initial collection, but must not skip unsynced turns.
     const historyScope = input.mode === "new" ? input.historyScope ?? "recent" : undefined;
 
@@ -1780,6 +1225,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
           ? {
               syncedEpoch: targetAnchor.syncedEpoch,
               syncedSeq: targetAnchor.syncedSeq,
+              ...(input.stopAfterTurnId ? { stopAfterTurnId: input.stopAfterTurnId } : {}),
             }
           : {}),
       });
@@ -1800,12 +1246,46 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     }
 
     if (collected.turns.length === 0) {
+      let clearedStaleActivity = false;
+      if (
+        input.mode === "sync" &&
+        currentTodo &&
+        targetAnchor &&
+        !targetAnchor.needsResync &&
+        !store.isReadOnly() &&
+        collected.fullyConsumed &&
+        (targetAnchor.hasUnsyncedActivity ||
+          (collected.capturedUpToSeq !== undefined &&
+            (targetAnchor.syncedSeq === undefined ||
+              collected.capturedUpToSeq > targetAnchor.syncedSeq)))
+      ) {
+        const noiseUpToSeq =
+          collected.capturedUpToSeq !== undefined
+            ? targetAnchor.syncedSeq !== undefined
+              ? Math.max(targetAnchor.syncedSeq, collected.capturedUpToSeq)
+              : collected.capturedUpToSeq
+            : undefined;
+        const aligned = await store.alignNoiseAnchor({
+          todoId: currentTodo.id,
+          agentId: verifiedAgent.agentId,
+          expectedSyncedEpoch: targetAnchor.syncedEpoch,
+          expectedSyncedSeq: targetAnchor.syncedSeq,
+          targetEpoch: collected.capturedEpoch,
+          ...(noiseUpToSeq !== undefined ? { noiseUpToSeq } : {}),
+          readHead: () => readTimelineHead(paseo, verifiedAgent.agentId),
+        });
+        if (aligned.ok && aligned.clearedActivity) {
+          clearedStaleActivity = true;
+        }
+      }
       return {
         ok: false as const,
         code: "no_new_turns" as const,
         message:
           input.mode === "sync"
-            ? "当前没有新的可读对话轮次可供同步。"
+            ? clearedStaleActivity
+              ? "当前没有新的可读对话轮次可供同步，已清除待同步提醒。"
+              : "当前没有新的可读对话轮次可供同步。"
             : "所选范围内暂无可读对话，请切换范围或稍后重试。",
       };
     }
@@ -1840,7 +1320,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
             projectName: verifiedAgent.identity.projectName,
             currentTodo: {
               title: currentTodo!.title,
-              status: currentTodo!.status,
               progressNote: currentTodo!.progressNote,
               nextSteps: currentTodo!.nextSteps,
             },
@@ -1898,14 +1377,23 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     }
 
     const promptMeta = getPromptMeta();
-    const effectiveCapturedFromSeq = selectedTurns[0]?.seqStart ?? collected.capturedFromSeq;
-    const effectiveCapturedUpToSeq =
-      selectedTurns[selectedTurns.length - 1]?.seqEnd ?? collected.capturedUpToSeq;
     const effectiveFullyConsumed =
       collected.fullyConsumed &&
       extraRemainingTurns === 0 &&
       !extraTruncatedOlder &&
       !effectiveOversizedFirstTurn;
+    const effectiveCapturedFromSeq = selectedTurns[0]?.seqStart ?? collected.capturedFromSeq;
+    const lastSelectedSeqEnd = selectedTurns[selectedTurns.length - 1]?.seqEnd;
+    const includeTrailingNoise =
+      extraRemainingTurns === 0 &&
+      !effectiveOversizedFirstTurn &&
+      (collectMode === "initial" || collected.fullyConsumed);
+    const effectiveCapturedUpToSeq =
+      includeTrailingNoise &&
+      collected.capturedUpToSeq !== undefined &&
+      (lastSelectedSeqEnd === undefined || collected.capturedUpToSeq > lastSelectedSeqEnd)
+        ? collected.capturedUpToSeq
+        : lastSelectedSeqEnd ?? collected.capturedUpToSeq;
 
     const remainingForL2 = Math.min(
       budgets.l2CharBudget,
@@ -1915,9 +1403,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       effectiveContextLevel === "L2" && remainingForL2 > 80
         ? await collectL2ProjectContext({
             identity: verifiedAgent.identity,
-            store,
-            projectKey: resolvedProjectKey,
-            currentTodoId: currentTodo?.id,
             maxChars: remainingForL2,
           })
         : null;
@@ -1968,7 +1453,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       model: routed.profile.model,
       contextLevel: effectiveContextLevel,
       ...(l2Context ? { l2Modules: l2Context.modules } : {}),
-      includedPersistedTodoIds: l2Context ? l2Context.includedPersistedTodoIds : [],
       secretToken: secret.secretToken,
       systemPrompt: built.systemPrompt,
       userPrompt: built.userPrompt,
@@ -2018,7 +1502,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       contextLevel: snapshot.contextLevel,
       ...(historyScope ? { historyScope } : {}),
       ...(snapshot.l2Modules ? { l2Modules: [...snapshot.l2Modules] } : {}),
-      includedPersistedTodoIds: [...snapshot.includedPersistedTodoIds],
       systemPrompt: snapshot.systemPrompt,
       previewText: snapshot.userPrompt,
       capturedEpoch: snapshot.capturedEpoch,
@@ -2039,7 +1522,11 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       fullyConsumed: snapshot.fullyConsumed,
       totalChars: snapshot.totalChars,
     };
-  });
+  }
+
+  server.handle(aiPreviewContextRpc, async (input, { paseo }) =>
+    buildPreviewSnapshot(input, paseo),
+  );
 
   server.handle(aiDraftNewRpc, async (input, { paseo }) => {
     await initPromise;
@@ -2114,11 +1601,11 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     };
   });
 
-  server.handle(aiSyncDiffRpc, async (input, { paseo }) => {
+  async function executeSyncDiffForPreview(previewId: string, paseo: PaseoApi) {
     await initPromise;
     const currentSettings = await getFreshSettings();
     const validated = await contextRegistry.validatePreviewBeforeSend({
-      previewId: input.previewId,
+      previewId,
       expectedMode: "sync",
       settings: currentSettings,
       getLatestSettings: () => latestSettings,
@@ -2208,15 +1695,35 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       truncatedOlderHistory: validated.preview.truncatedOlderHistory,
       currentTodo: {
         title: currentTodo.title,
-        status: currentTodo.status,
         progressNote: currentTodo.progressNote,
         nextSteps: currentTodo.nextSteps,
       },
       diff: llmResult.data,
     };
-  });
+  }
 
-  server.handle(aiApplyDiffRpc, async (input, { paseo }) => {
+  server.handle(aiSyncDiffRpc, async (input, { paseo }) =>
+    executeSyncDiffForPreview(input.previewId, paseo),
+  );
+
+  async function executeApplyDiff(
+    input: {
+      draftId: string;
+      todoId: string;
+      baseRevision: number;
+      agentId: string;
+      expectedSyncedEpoch?: string;
+      expectedSyncedSeq?: number;
+      acceptTitle: boolean;
+      acceptProgressNote: boolean;
+      acceptCompleteStepIds: readonly string[];
+      acceptRemoveStepIds?: readonly string[];
+      acceptNewSteps: readonly AiStepItem[];
+      skipOversizedTurn: boolean;
+      deferCursorAdvance: boolean;
+    },
+    paseo: PaseoApi,
+  ) {
     await initPromise;
     await settingsReadyPromise;
     const claimed = contextRegistry.claimDraft(input.draftId);
@@ -2265,6 +1772,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       }
 
       const allowedCompleteIds = new Set(draft.modelOutput.completeStepIds);
+      const selectedCompleteIds = new Set(input.acceptCompleteStepIds);
       for (const stepId of input.acceptCompleteStepIds) {
         if (!allowedCompleteIds.has(stepId)) {
           return {
@@ -2275,7 +1783,26 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         }
       }
 
-      if (!isMultisetSubset(input.acceptNewSteps, draft.modelOutput.newSteps)) {
+      const allowedRemoveIds = new Set(draft.modelOutput.removeStepIds);
+      const acceptRemoveStepIds = input.acceptRemoveStepIds ?? [];
+      for (const stepId of acceptRemoveStepIds) {
+        if (!allowedRemoveIds.has(stepId)) {
+          return {
+            ok: false as const,
+            code: "validation" as const,
+            message: `移除步骤 ID "${stepId}" 不在当前 AI Diff 建议列表中。`,
+          };
+        }
+        if (selectedCompleteIds.has(stepId)) {
+          return {
+            ok: false as const,
+            code: "validation" as const,
+            message: `步骤 ID "${stepId}" 不能同时勾选完成和移除。`,
+          };
+        }
+      }
+
+      if (!isStepMultisetSubset(input.acceptNewSteps, draft.modelOutput.newSteps)) {
         return {
           ok: false as const,
           code: "validation" as const,
@@ -2283,14 +1810,17 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         };
       }
 
-      // P1 #15: Derive auto-sync target strictly from the draft's bound workspaceIdentity,
-      // never from mutable project-wide identityCache (which another client's worktree could overwrite).
       const existingBeforeApply = store.getTodo(draft.todoId);
-      const autoSyncForProject = getProjectConfig(draft.projectKey).autoSyncMarkdown;
-      const ensureTargetForApply =
-        existingBeforeApply?.lifecycle === "persisted" && autoSyncForProject
-          ? await resolveCurrentAutoSyncTarget(draft.projectKey, draft.workspaceIdentity)
-          : undefined;
+      const anchorBeforeApply = existingBeforeApply?.anchors.find(
+        (item) => item.agentId === draft.anchorAgentId,
+      );
+      if (anchorBeforeApply?.archivedAt) {
+        return {
+          ok: false as const,
+          code: "validation" as const,
+          message: "该关联对话已归档，不再支持同步。",
+        };
+      }
 
       // P1 #11: Perform real-time timeline range check inside Store's serial commit critical section.
       const applied = await store.applyAiDiff({
@@ -2306,12 +1836,11 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         skipOversizedTurn: input.skipOversizedTurn,
         deferCursorAdvance: input.deferCursorAdvance,
         suggestedTitle: draft.modelOutput.suggestedTitle,
-        suggestedStatus: draft.modelOutput.suggestedStatus,
         progressNote: draft.modelOutput.progressNote,
         acceptTitle: input.acceptTitle,
-        acceptStatus: input.acceptStatus,
         acceptProgressNote: input.acceptProgressNote,
         acceptCompleteStepIds: input.acceptCompleteStepIds,
+        acceptRemoveStepIds,
         acceptNewSteps: input.acceptNewSteps,
         verifyHistory: async () => {
           let head;
@@ -2334,7 +1863,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
           }
           return { ok: true as const, latestHead: head };
         },
-        ...(ensureTargetForApply ? { ensureTargetPaths: [ensureTargetForApply] } : {}),
       });
 
       if (!applied.ok) {
@@ -2364,18 +1892,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
 
       contextRegistry.deleteDraft(draft.draftId);
       draftDeleted = true;
-      if (
-        applied.businessChanged &&
-        applied.todo.lifecycle === "persisted" &&
-        applied.pendingTargetPaths.length > 0 &&
-        autoSyncForProject
-      ) {
-        await scheduleAutoExports(
-          draft.projectKey,
-          applied.pendingTargetPaths,
-          draft.workspaceIdentity,
-        );
-      }
 
       return {
         ok: true as const,
@@ -2391,14 +1907,192 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         contextRegistry.releaseDraftClaim(draft.draftId);
       }
     }
-  });
+  }
+
+  server.handle(aiApplyDiffRpc, async (input, { paseo }) =>
+    executeApplyDiff(input, paseo),
+  );
+
+  function isAutoSyncStillEnabled(): boolean {
+    return (
+      !disposed &&
+      !store.isReadOnly() &&
+      latestSettings?.status === "ready" &&
+      latestSettings.values.autoSyncOnTurn === true
+    );
+  }
+
+  async function runAutoAiSync(
+    paseo: PaseoApi,
+    todoId: string,
+    agentId: string,
+    completedTurnId: string,
+  ): Promise<void> {
+    const key = makeAutoSyncKey(todoId, agentId);
+    if (disposed || store.isReadOnly()) return;
+    if (activeAutoAiSyncs.has(key)) {
+      rerunAutoAiSyncs.set(key, completedTurnId);
+      return;
+    }
+    activeAutoAiSyncs.add(key);
+    try {
+      const settingsNow = await getFreshSettings();
+      if (
+        disposed ||
+        store.isReadOnly() ||
+        !settingsNow ||
+        settingsNow.status !== "ready" ||
+        !settingsNow.values.autoSyncOnTurn
+      ) {
+        return;
+      }
+
+      const todo = store.getTodo(todoId);
+      const anchor = todo?.anchors.find((item) => item.agentId === agentId);
+      if (!todo || !anchor || anchor.archivedAt || anchor.needsResync || !anchor.syncedEpoch) {
+        return;
+      }
+
+      const preview = await buildPreviewSnapshot(
+        {
+          mode: "sync",
+          projectKey: todo.projectKey,
+          agentId,
+          todoId,
+          stopAfterTurnId: completedTurnId,
+        },
+        paseo,
+      );
+      if (!preview.ok) {
+        if (preview.code !== "no_new_turns") {
+          console.log("[todoflow] auto-sync skipped", {
+            todoId,
+            agentId,
+            code: preview.code,
+          });
+        }
+        return;
+      }
+
+      if (preview.oversizedFirstTurn) {
+        console.log("[todoflow] auto-sync skipped", {
+          todoId,
+          agentId,
+          code: "oversized_first_turn",
+        });
+        return;
+      }
+
+      if (!isAutoSyncStillEnabled()) {
+        contextRegistry.consumePreview(preview.previewId);
+        return;
+      }
+
+      const diff = await executeSyncDiffForPreview(preview.previewId, paseo);
+      if (!diff.ok) {
+        console.log("[todoflow] auto-sync failed at diff", {
+          todoId,
+          agentId,
+          code: diff.code,
+        });
+        return;
+      }
+
+      if (!isAutoSyncStillEnabled()) {
+        contextRegistry.deleteDraft(diff.draftId);
+        return;
+      }
+
+      const trimmedNewSteps = trimAiNewStepsToOpenLimit(
+        diff.currentTodo.nextSteps,
+        diff.diff.completeStepIds,
+        diff.diff.removeStepIds,
+        diff.diff.newSteps,
+      );
+
+      const applied = await executeApplyDiff(
+        {
+          draftId: diff.draftId,
+          todoId: diff.todoId,
+          baseRevision: diff.baseRevision,
+          agentId: diff.anchorAgentId,
+          expectedSyncedEpoch: diff.expectedSyncedEpoch,
+          expectedSyncedSeq: diff.expectedSyncedSeq,
+          acceptTitle: true,
+          acceptProgressNote: true,
+          acceptCompleteStepIds: diff.diff.completeStepIds,
+          acceptRemoveStepIds: diff.diff.removeStepIds,
+          acceptNewSteps: trimmedNewSteps,
+          skipOversizedTurn: false,
+          deferCursorAdvance: false,
+        },
+        paseo,
+      );
+      if (!applied.ok) {
+        console.log("[todoflow] auto-sync failed at apply", {
+          todoId,
+          agentId,
+          code: applied.code,
+        });
+      }
+    } catch (err) {
+      console.error("[todoflow] auto-sync error", {
+        todoId,
+        agentId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      activeAutoAiSyncs.delete(key);
+      const nextTurnId = rerunAutoAiSyncs.get(key);
+      if (nextTurnId !== undefined) {
+        rerunAutoAiSyncs.delete(key);
+        if (!disposed && !store.isReadOnly() && store.hasActiveTodoForAgent(agentId)) {
+          scheduleAutoAiSync(paseo, todoId, agentId, nextTurnId);
+        }
+      }
+    }
+  }
+
+  function scheduleAutoAiSync(
+    paseo: PaseoApi,
+    todoId: string,
+    agentId: string,
+    completedTurnId: string,
+  ): void {
+    if (disposed || store.isReadOnly()) return;
+    const key = makeAutoSyncKey(todoId, agentId);
+    if (activeAutoAiSyncs.has(key)) {
+      rerunAutoAiSyncs.set(key, completedTurnId);
+      return;
+    }
+    const existing = pendingAutoAiSyncs.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+    }
+    const timer = setTimeout(() => {
+      if (pendingAutoAiSyncs.get(key)?.timer === timer) {
+        pendingAutoAiSyncs.delete(key);
+      }
+      if (disposed) return;
+      void runAutoAiSync(paseo, todoId, agentId, completedTurnId).catch((err: unknown) => {
+        console.error("[todoflow] scheduled auto-sync failed", {
+          todoId,
+          agentId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }, autoAiSyncDebounceMs);
+    pendingAutoAiSyncs.set(key, { timer, completedTurnId });
+  }
 
   return async () => {
     disposed = true;
-    for (const pending of pendingAutoExports.values()) {
-      clearTimeout(pending.timer);
+    for (const entry of pendingAutoAiSyncs.values()) {
+      clearTimeout(entry.timer);
     }
-    pendingAutoExports.clear();
+    pendingAutoAiSyncs.clear();
+    rerunAutoAiSyncs.clear();
+    stopArchiveHook();
     stopTurnHook();
     stopSettings();
     contextRegistry.clear();

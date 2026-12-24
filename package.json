@@ -1,9 +1,10 @@
 {
   "name": "todoflow",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "files": [
     "paseo-plugin.json",
+    "assets/",
     "index.client.ts",
     "index.client.tsx",
     "index.server.ts",

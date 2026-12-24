@@ -23,17 +23,10 @@ import {
   MAX_OUTPUT_TOKENS,
   type LlmProfile,
   type LlmProtocol,
-  type MarkdownTarget,
   type PluginSettings,
-  type ProjectConfig,
 } from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
 import { useTodosWatch } from "./watch-store";
-
-interface KnownProject {
-  projectKey: string;
-  label: string;
-}
 
 type KeyMode = "none" | "env" | "secret";
 
@@ -123,31 +116,6 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const clearSecretKey = useRpc(secretsClearKeyRpc);
   const testProfile = useRpc(llmTestProfileRpc);
 
-  const knownProjects = useMemo<KnownProject[]>(() => {
-    const map = new Map<string, string>();
-    for (const todo of watch.event?.todos ?? []) {
-      map.set(todo.projectKey, todo.projectName || todo.projectKey);
-    }
-    for (const exp of Object.values(watch.event?.projectExports ?? {})) {
-      if (!map.has(exp.projectKey)) {
-        map.set(exp.projectKey, exp.projectKey);
-      }
-    }
-    if (settings.status === "ready") {
-      for (const projectKey of Object.keys(settings.values.projectConfigs)) {
-        if (!map.has(projectKey)) {
-          map.set(projectKey, projectKey);
-        }
-      }
-    }
-    return [...map.entries()].map(([projectKey, label]) => ({ projectKey, label }));
-  }, [watch.event, settings]);
-
-  const [selectedProjectKey, setSelectedProjectKey] = useState<string>("");
-  const [draftTarget, setDraftTarget] = useState<MarkdownTarget>("main_repo");
-  const [draftPath, setDraftPath] = useState<string>("todolist.md");
-  const [draftAutoSync, setDraftAutoSync] = useState<boolean>(false);
-  const [draftPreferredProfileId, setDraftPreferredProfileId] = useState<string>("");
   const [confirmClearAllSecrets, setConfirmClearAllSecrets] = useState(false);
   const [clearingAllSecrets, setClearingAllSecrets] = useState(false);
 
@@ -164,34 +132,9 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [testBusyId, setTestBusyId] = useState<string | null>(null);
   const [testFeedback, setTestFeedback] = useState<Record<string, { ok: boolean; text: string }>>({});
 
-  useEffect(() => {
-    if (!selectedProjectKey && knownProjects.length > 0) {
-      setSelectedProjectKey(knownProjects[0].projectKey);
-    }
-  }, [knownProjects, selectedProjectKey]);
-
   const activeRevision = settings.status === "ready" ? settings.revision : "";
   const profiles = settings.status === "ready" ? settings.values.llmProfiles : [];
   const defaultProfileId = settings.status === "ready" ? settings.values.defaultProfileId ?? "" : "";
-  const projectConfigs = settings.status === "ready" ? settings.values.projectConfigs : {};
-  const activeConfig: ProjectConfig | undefined =
-    settings.status === "ready" && selectedProjectKey
-      ? projectConfigs[selectedProjectKey]
-      : undefined;
-
-  useEffect(() => {
-    setDraftTarget(activeConfig?.markdownTarget ?? "main_repo");
-    setDraftPath(activeConfig?.markdownPath ?? "todolist.md");
-    setDraftAutoSync(activeConfig?.autoSyncMarkdown ?? false);
-    setDraftPreferredProfileId(activeConfig?.preferredProfileId ?? "");
-  }, [
-    selectedProjectKey,
-    activeRevision,
-    activeConfig?.markdownTarget,
-    activeConfig?.markdownPath,
-    activeConfig?.autoSyncMarkdown,
-    activeConfig?.preferredProfileId,
-  ]);
 
   const refreshSecretStatuses = useCallback(async () => {
     if (settings.status !== "ready") return;
@@ -228,27 +171,6 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         alignItems: "center" as const,
         flexWrap: "wrap" as const,
         gap: 6,
-      },
-      chip: {
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-      },
-      chipActive: {
-        borderColor: theme.colors.accent,
-        backgroundColor: theme.colors.accent,
-      },
-      chipText: {
-        color: theme.colors.foreground,
-        fontSize: theme.fontSize?.sm ?? 12,
-      },
-      chipTextActive: {
-        color: theme.colors.accentForeground,
-        fontSize: theme.fontSize?.sm ?? 12,
-        fontWeight: "600" as const,
       },
       primaryBtn: {
         backgroundColor: theme.colors.accent,
@@ -321,34 +243,6 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     }
     setSavedMessage(okText);
     return true;
-  }
-
-  async function handleSaveProjectConfig() {
-    if (settings.status !== "ready" || !selectedProjectKey) return;
-    const trimmedPath = draftPath.trim();
-    if (!trimmedPath) {
-      setUnsavedConflict("导出相对路径不能为空。");
-      return;
-    }
-
-    const nextConfig: ProjectConfig = {
-      projectKey: selectedProjectKey,
-      markdownTarget: draftTarget,
-      markdownPath: trimmedPath,
-      autoSyncMarkdown: draftAutoSync,
-      ...(draftPreferredProfileId ? { preferredProfileId: draftPreferredProfileId } : {}),
-    };
-
-    await saveWithConflictHandling(
-      {
-        ...settings.values,
-        projectConfigs: {
-          ...settings.values.projectConfigs,
-          [selectedProjectKey]: nextConfig,
-        },
-      },
-      "项目导出与模型路由策略已保存。",
-    );
   }
 
   async function handleSaveDefaultProfile(nextDefaultId: string) {
@@ -464,14 +358,6 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   async function handleDeleteProfile(profile: LlmProfile) {
     if (settings.status !== "ready") return;
-    const referencing = Object.values(settings.values.projectConfigs).filter(
-      (cfg) => cfg.preferredProfileId === profile.id,
-    );
-    if (referencing.length > 0) {
-      const names = referencing.map((cfg) => cfg.projectKey).join("、");
-      setUnsavedConflict(`禁止删除：该方案正被项目绑定（${names}）。请先在对应项目中解除绑定。`);
-      return;
-    }
 
     const nextProfiles = settings.values.llmProfiles.filter((item) => item.id !== profile.id);
     const nextDefault =
@@ -672,10 +558,6 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         })()),
   );
 
-  const boundMissingProfile =
-    Boolean(activeConfig?.preferredProfileId) &&
-    !profiles.some((p) => p.id === activeConfig?.preferredProfileId);
-
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.content}>
       <SettingsSection title="配置状态">
@@ -711,19 +593,34 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <SettingsSection title="模型配置方案 (LLM Profiles)">
         <SettingsCard>
           {settings.status === "ready" ? (
-            <SettingsSwitch
-              label="一键 AI 同步"
-              hint="点击 AI 同步后，直接向项目或默认模型发送上下文，并应用进度、步骤、标题和状态更新。关闭后先预览再逐项确认。AI 新建始终保留审核。"
-              value={settings.values.oneClickSync}
-              disabled={settings.saving}
-              onValueChange={(oneClickSync) => {
-                if (settings.status !== "ready") return;
-                void saveWithConflictHandling(
-                  { ...settings.values, oneClickSync },
-                  oneClickSync ? "已开启一键 AI 同步。" : "AI 同步已恢复手动确认。",
-                );
-              }}
-            />
+            <>
+              <SettingsSwitch
+                label="对话完成自动 AI 同步"
+                hint="默认开启。每轮对话完成后，自动调用已配置的模型（云端 L1 / 本地 L2）更新关联任务并推进游标。失败或超长首轮时保留提醒，不覆盖数据。"
+                value={settings.values.autoSyncOnTurn}
+                disabled={settings.saving}
+                onValueChange={(autoSyncOnTurn) => {
+                  if (settings.status !== "ready") return;
+                  void saveWithConflictHandling(
+                    { ...settings.values, autoSyncOnTurn },
+                    autoSyncOnTurn ? "已开启对话完成自动 AI 同步。" : "已关闭对话完成自动 AI 同步。",
+                  );
+                }}
+              />
+              <SettingsSwitch
+                label="一键 AI 同步"
+                hint="点击 AI 同步后，直接向默认模型发送上下文，并应用进度、步骤和标题更新。关闭后先预览再逐项确认。AI 新建始终保留审核。"
+                value={settings.values.oneClickSync}
+                disabled={settings.saving}
+                onValueChange={(oneClickSync) => {
+                  if (settings.status !== "ready") return;
+                  void saveWithConflictHandling(
+                    { ...settings.values, oneClickSync },
+                    oneClickSync ? "已开启一键 AI 同步。" : "AI 同步已恢复手动确认。",
+                  );
+                }}
+              />
+            </>
           ) : null}
           <SettingsRow
             label="密钥库机制"
@@ -739,7 +636,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
           {settings.status === "ready" && profiles.length > 0 ? (
             <SettingsSelect<string>
               label="全局默认方案 (defaultProfileId)"
-              hint="仅在项目未单独绑定 preferredProfileId 时生效；项目绑定缺失时禁止回退默认。"
+              hint="AI 新建与同步默认使用的模型方案。"
               value={defaultProfileId}
               options={[
                 { label: "（未设置全局默认）", value: "" },
@@ -762,9 +659,6 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
               ) : (
                 profiles.map((profile) => {
                   const status = secretStatuses[profile.id];
-                  const referencedCount = Object.values(projectConfigs).filter(
-                    (cfg) => cfg.preferredProfileId === profile.id,
-                  ).length;
                   const feedback = testFeedback[profile.id];
                   return (
                     <View
@@ -800,7 +694,6 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
                         {status?.configured
                           ? `已配置 (${status.masked ?? "已脱敏"})`
                           : "未配置或未就绪"}
-                        {referencedCount > 0 ? ` · 被 ${referencedCount} 个项目绑定` : ""}
                       </Text>
 
                       {status?.error ? <Text style={styles.warnText}>{status.error}</Text> : null}
@@ -1054,106 +947,6 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         ) : null}
       </SettingsSection>
 
-      <SettingsSection title="项目级模型路由与 Markdown 导出策略">
-        <SettingsCard>
-          {knownProjects.length === 0 ? (
-            <SettingsRow
-              label="暂无已识别项目"
-              hint="打开任意工作区的 TodoFlow 面板或创建任务后，此处会显示可配置的项目。"
-            />
-          ) : (
-            <View style={{ padding: 12, gap: 8 }}>
-              <Text style={styles.noteText}>选择项目：</Text>
-              <View style={styles.row}>
-                {knownProjects.map((project) => {
-                  const active = selectedProjectKey === project.projectKey;
-                  return (
-                    <Pressable
-                      key={project.projectKey}
-                      accessibilityRole="button"
-                      style={[styles.chip, active ? styles.chipActive : null]}
-                      onPress={() => setSelectedProjectKey(project.projectKey)}
-                    >
-                      <Text style={active ? styles.chipTextActive : styles.chipText}>
-                        {project.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          )}
-
-          {settings.status === "ready" && selectedProjectKey ? (
-            <>
-              <SettingsRow label="Project Key" hint={selectedProjectKey} />
-              {boundMissingProfile ? (
-                <SettingsRow
-                  label="绑定方案已缺失"
-                  error={`项目绑定的 "${activeConfig?.preferredProfileId}" 不存在，AI 外发已硬阻断（请重新绑定或切回全局默认）。`}
-                />
-              ) : null}
-              <SettingsSelect<string>
-                label="项目专属模型方案 (preferredProfileId)"
-                hint="为敏感项目绑定专属本地模型；若绑定方案丢失，系统硬阻断且绝不回退云端默认。"
-                value={draftPreferredProfileId}
-                options={[
-                  { label: "跟随全局默认", value: "" },
-                  ...profiles.map((p) => ({
-                    label: `${p.name} (${p.model})`,
-                    value: p.id,
-                  })),
-                  ...(boundMissingProfile && activeConfig?.preferredProfileId
-                    ? [
-                        {
-                          label: `[已缺失] ${activeConfig.preferredProfileId}`,
-                          value: activeConfig.preferredProfileId,
-                        },
-                      ]
-                    : []),
-                ]}
-                disabled={settings.saving}
-                onValueChange={setDraftPreferredProfileId}
-              />
-              <SettingsSelect<MarkdownTarget>
-                label="导出基准目录 (markdownTarget)"
-                hint="main_repo 导出至主工作树（bare 仓禁用）；workspace_cwd 导出至当前工作树。"
-                value={draftTarget}
-                options={[
-                  { label: "主仓工作树 (main_repo)", value: "main_repo" },
-                  { label: "当前工作树 (workspace_cwd)", value: "workspace_cwd" },
-                ]}
-                disabled={settings.saving}
-                onValueChange={setDraftTarget}
-              />
-              <SettingsInput
-                key={`${selectedProjectKey}-${settings.revision}`}
-                label="导出相对路径 (markdownPath)"
-                hint="例如 todolist.md 或 docs/todolist.md（禁止绝对路径、.. 与符号链接）"
-                initialValue={draftPath}
-                placeholder="todolist.md"
-                disabled={settings.saving}
-                onChangeText={setDraftPath}
-              />
-              <SettingsSwitch
-                label="防抖自动导出 (autoSyncMarkdown)"
-                hint="开启后，仅在已沉淀任务正文变更或集合增删时防抖导出（入队即锁定目标目录；红点与导出状态变更绝不触发）。"
-                value={draftAutoSync}
-                disabled={settings.saving}
-                onValueChange={setDraftAutoSync}
-              />
-              <SettingsAction
-                label="保存项目策略"
-                hint="保存当前项目的模型路由绑定与 Markdown 导出设置"
-                actionLabel={settings.saving ? "保存中..." : "保存"}
-                disabled={settings.saving}
-                onPress={() => void handleSaveProjectConfig()}
-              />
-            </>
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
-
       <SettingsSection title="本地数据目录、密钥与备份说明">
         <SettingsCard>
           <SettingsRow
@@ -1162,7 +955,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
           />
           <SettingsRow
             label="本地任务总数"
-            hint={`${watch.event?.todos.length ?? 0} 条（已完成 ${(watch.event?.todos ?? []).filter((t) => t.status === "done").length} 条，临时 ${(watch.event?.todos ?? []).filter((t) => t.lifecycle === "ephemeral").length} 条）`}
+            hint={`${watch.event?.todos.length ?? 0} 条`}
           />
           <SettingsRow
             label="已存 UI 密钥数"
@@ -1240,7 +1033,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
               </View>
             )}
             <Text style={styles.noteText}>
-              卸载清理指引：移除插件后，{watch.event?.health.dataDir || "<PASEO_HOME>/plugin-data/todoflow"} 目录及其中的 todos.json、secrets.json 与 .bak 备份可能保留；如需彻底清空本地插件数据，请手动删除该目录（不会影响各项目目录内已导出的 todolist.md）。
+              卸载清理指引：移除插件后，{watch.event?.health.dataDir || "<PASEO_HOME>/plugin-data/todoflow"} 目录及其中的 todos.json、secrets.json 与 .bak 备份可能保留；如需彻底清空本地插件数据，请手动删除该目录。
             </Text>
           </View>
         </SettingsCard>

@@ -4,16 +4,13 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { StoreHealth, TodosWatchEvent } from "../shared/contracts";
 import {
+  MAX_OPEN_AI_STEPS,
   todoStoreFileSchema,
+  type AiStepItem,
   type PlanStep,
-  type ProjectExportState,
   type ProjectTodo,
-  type TodoLifecycle,
-  type TodoStatus,
   type TodoStoreFile,
 } from "../shared/schema";
-import { computeDesiredSetHash } from "./md-export";
-import { makeExportKey, normalizePathForPlatform } from "./paths";
 
 import {
   evaluateAnchorTimelineState,
@@ -33,10 +30,8 @@ export interface CreateTodoStoreInput {
   projectKey: string;
   projectName: string;
   title: string;
-  status?: TodoStatus;
   progressNote?: string;
   nextSteps?: PlanStep[];
-  lifecycle?: TodoLifecycle;
   tags?: string[];
   anchor?: {
     agentId: string;
@@ -49,7 +44,6 @@ export interface CreateTodoStoreInput {
     hasUnsyncedActivity?: boolean;
     needsResync?: boolean;
   };
-  ensureTargetPaths?: readonly string[];
   beforeCommit?: () => Promise<
     | {
         ok: true;
@@ -60,7 +54,7 @@ export interface CreateTodoStoreInput {
           needsResync?: boolean;
         };
       }
-    | { ok: false; code: "range_invalidated"; message: string }
+    | { ok: false; code: "range_invalidated" | "validation"; message: string }
   >;
 }
 
@@ -74,7 +68,10 @@ export interface LinkAgentStoreInput {
   appendNote?: string;
   syncedEpoch?: string;
   syncedSeq?: number;
-  ensureTargetPaths?: readonly string[];
+  beforeCommit?: () => Promise<
+    | { ok: true }
+    | { ok: false; code: "validation"; message: string }
+  >;
 }
 
 export interface AnchorActivityUpdate {
@@ -116,32 +113,46 @@ export type MarkAnchorReadResult =
       currentSyncedSeq?: number;
     };
 
+export interface AlignNoiseAnchorInput {
+  todoId: string;
+  agentId: string;
+  expectedSyncedEpoch?: string;
+  expectedSyncedSeq?: number;
+  targetEpoch: string;
+  noiseUpToSeq?: number;
+  readHead: () => Promise<TimelineHeadSnapshot>;
+}
+
+export type AlignNoiseAnchorResult =
+  | {
+      ok: true;
+      storeRevision: number;
+      todo: ProjectTodo;
+      clearedActivity: boolean;
+      syncedEpoch?: string;
+      syncedSeq?: number;
+    }
+  | {
+      ok: false;
+      code: "conflict" | "not_found" | "readonly" | "validation";
+      message: string;
+      currentSyncedEpoch?: string;
+      currentSyncedSeq?: number;
+    };
+
 export interface UpdateTodoStoreInput {
   id: string;
   expectedRevision: number;
   title?: string;
-  status?: TodoStatus;
   progressNote?: string;
   nextSteps?: PlanStep[];
-  lifecycle?: TodoLifecycle;
   tags?: string[];
   removeAnchorAgentIds?: string[];
-  ensureTargetPaths?: readonly string[];
 }
 
 export interface DeleteTodoStoreInput {
   id: string;
   expectedRevision: number;
-  ensureTargetPaths?: readonly string[];
-}
-
-export interface RecordExportResultInput {
-  projectKey: string;
-  targetPath: string;
-  ok: boolean;
-  desiredSetHash?: string;
-  exportedSetHash?: string;
-  error?: string;
 }
 
 export interface ApplyAiDiffStoreInput {
@@ -157,19 +168,17 @@ export interface ApplyAiDiffStoreInput {
   skipOversizedTurn: boolean;
   deferCursorAdvance: boolean;
   suggestedTitle?: string;
-  suggestedStatus?: TodoStatus;
   progressNote?: string;
   acceptTitle: boolean;
-  acceptStatus: boolean;
   acceptProgressNote: boolean;
   acceptCompleteStepIds: readonly string[];
-  acceptNewSteps: readonly string[];
+  acceptRemoveStepIds?: readonly string[];
+  acceptNewSteps: readonly AiStepItem[];
   latestHead?: TimelineHeadSnapshot;
   verifyHistory?: () => Promise<
     | { ok: true; latestHead: TimelineHeadSnapshot }
     | { ok: false; code: "range_invalidated"; message: string }
   >;
-  ensureTargetPaths?: readonly string[];
 }
 
 export type ApplyAiDiffStoreResult =
@@ -179,7 +188,6 @@ export type ApplyAiDiffStoreResult =
       todo: ProjectTodo;
       cursorAdvanced: boolean;
       businessChanged: boolean;
-      pendingTargetPaths: string[];
       syncedEpoch?: string;
       syncedSeq?: number;
       hasUnsyncedActivity: boolean;
@@ -207,7 +215,6 @@ function emptyStore(): TodoStoreFile {
     schemaVersion: 1,
     storeRevision: 0,
     todos: [],
-    projectExports: {},
   };
 }
 
@@ -268,7 +275,7 @@ export class TodoStore {
   private initialized = false;
   private mutationChain: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<(event: TodosWatchEvent) => void>();
-  private unfinishedAgentIndex = new Map<string, Set<string>>();
+  private activeAgentIndex = new Map<string, Set<string>>();
 
   constructor(options: TodoStoreOptions) {
     this.dataDir = path.resolve(options.dataDir);
@@ -355,7 +362,7 @@ export class TodoStore {
       }
 
       this.state = validated.data;
-      this.rebuildUnfinishedAgentIndex();
+      this.rebuildActiveAgentIndex();
       this.readOnly = false;
       this.health = { status: "ok", dataDir: this.dataDir };
       this.initialized = true;
@@ -403,11 +410,11 @@ export class TodoStore {
     return structuredClone(this.state.todos.filter((item) => item.projectKey === projectKey));
   }
 
-  private rebuildUnfinishedAgentIndex(): void {
+  private rebuildActiveAgentIndex(): void {
     const next = new Map<string, Set<string>>();
     for (const todo of this.state.todos) {
-      if (todo.status === "done") continue;
       for (const anchor of todo.anchors) {
+        if (anchor.archivedAt) continue;
         let todoIds = next.get(anchor.agentId);
         if (!todoIds) {
           todoIds = new Set<string>();
@@ -416,57 +423,38 @@ export class TodoStore {
         todoIds.add(todo.id);
       }
     }
-    this.unfinishedAgentIndex = next;
+    this.activeAgentIndex = next;
   }
 
-  hasUnfinishedTodoForAgent(agentId: string): boolean {
-    const todoIds = this.unfinishedAgentIndex.get(agentId);
+  hasActiveTodoForAgent(agentId: string): boolean {
+    const todoIds = this.activeAgentIndex.get(agentId);
     return Boolean(todoIds && todoIds.size > 0);
   }
 
-  getUnfinishedAgentIds(): string[] {
-    return [...this.unfinishedAgentIndex.keys()];
+  getActiveAgentIds(): string[] {
+    return [...this.activeAgentIndex.keys()];
   }
 
-  getUnfinishedTodosByAgentId(agentId: string): ProjectTodo[] {
-    const todoIds = this.unfinishedAgentIndex.get(agentId);
+  getActiveTodosByAgentId(agentId: string): ProjectTodo[] {
+    const todoIds = this.activeAgentIndex.get(agentId);
     if (!todoIds || todoIds.size === 0) return [];
     const matches: ProjectTodo[] = [];
     for (const todo of this.state.todos) {
-      if (todo.status !== "done" && todoIds.has(todo.id)) {
+      if (todoIds.has(todo.id)) {
         matches.push(todo);
       }
     }
     return structuredClone(matches);
   }
 
-  getExportStatesForProject(projectKey: string): ProjectExportState[] {
-    return structuredClone(
-      Object.values(this.state.projectExports).filter((entry) => entry.projectKey === projectKey),
-    );
-  }
-
-  getExportState(projectKey: string, targetPath: string): ProjectExportState | undefined {
-    const key = makeExportKey(projectKey, normalizePathForPlatform(targetPath));
-    const entry = this.state.projectExports[key];
-    return entry ? structuredClone(entry) : undefined;
-  }
-
   buildWatchEvent(type: TodosWatchEvent["type"], projectKey?: string): TodosWatchEvent {
     const todos = projectKey
       ? this.state.todos.filter((item) => item.projectKey === projectKey)
       : this.state.todos;
-    const projectExports: Record<string, ProjectExportState> = {};
-    for (const [key, value] of Object.entries(this.state.projectExports)) {
-      if (!projectKey || value.projectKey === projectKey) {
-        projectExports[key] = value;
-      }
-    }
     return structuredClone({
       type,
       storeRevision: this.state.storeRevision,
       todos,
-      projectExports,
       health: this.health,
       emittedAt: this.now(),
     });
@@ -498,69 +486,8 @@ export class TodoStore {
     const serialized = `${JSON.stringify(nextState, null, 2)}\n`;
     await this.writeAtomic(this.storePath, serialized);
     this.state = nextState;
-    this.rebuildUnfinishedAgentIndex();
+    this.rebuildActiveAgentIndex();
     this.broadcastUpdate();
-  }
-
-  private collectProjectExportKeys(
-    projectExports: Record<string, ProjectExportState>,
-    projectKey: string,
-    ensureTargetPaths?: readonly string[],
-  ): Array<{ key: string; targetPath: string }> {
-    const result = new Map<string, string>();
-    for (const [key, entry] of Object.entries(projectExports)) {
-      if (entry.projectKey === projectKey) {
-        result.set(key, entry.targetPath);
-      }
-    }
-    if (ensureTargetPaths) {
-      for (const rawTarget of ensureTargetPaths) {
-        const normalizedTarget = normalizePathForPlatform(rawTarget);
-        const key = makeExportKey(projectKey, normalizedTarget);
-        result.set(key, normalizedTarget);
-      }
-    }
-    return [...result.entries()].map(([key, targetPath]) => ({ key, targetPath }));
-  }
-
-  private markProjectExportsPending(
-    nextState: TodoStoreFile,
-    projectKey: string,
-    forcePending: boolean,
-    ensureTargetPaths?: readonly string[],
-  ): string[] {
-    const targets = this.collectProjectExportKeys(
-      nextState.projectExports,
-      projectKey,
-      ensureTargetPaths,
-    );
-    if (targets.length === 0) return [];
-
-    const projectTodos = nextState.todos.filter((item) => item.projectKey === projectKey);
-    const desiredSetHash = computeDesiredSetHash(projectTodos);
-
-    for (const { key, targetPath } of targets) {
-      const existing = nextState.projectExports[key];
-      const pendingExport =
-        forcePending ||
-        !existing ||
-        existing.pendingExport ||
-        existing.lastExportedSetHash !== desiredSetHash;
-
-      nextState.projectExports[key] = {
-        projectKey,
-        targetPath,
-        pendingExport,
-        desiredSetHash,
-        ...(existing?.lastExportedSetHash !== undefined
-          ? { lastExportedSetHash: existing.lastExportedSetHash }
-          : {}),
-        ...(existing?.lastExportedAt !== undefined ? { lastExportedAt: existing.lastExportedAt } : {}),
-        ...(existing?.lastError !== undefined ? { lastError: existing.lastError } : {}),
-      };
-    }
-
-    return targets.map((t) => t.targetPath);
   }
 
   private readonlyError(): { ok: false; code: "readonly"; message: string } {
@@ -573,7 +500,7 @@ export class TodoStore {
 
   async createTodo(
     input: CreateTodoStoreInput,
-  ): Promise<StoreMutationResult<{ todo: ProjectTodo; pendingTargetPaths: string[] }>> {
+  ): Promise<StoreMutationResult<{ todo: ProjectTodo }>> {
     return this.enqueue(async () => {
       if (this.readOnly) return this.readonlyError();
 
@@ -603,10 +530,8 @@ export class TodoStore {
         projectKey: input.projectKey,
         projectName: input.projectName || input.projectKey,
         title: input.title.trim(),
-        status: input.status ?? "in_progress",
         progressNote: input.progressNote ?? "",
         nextSteps: input.nextSteps ? structuredClone(input.nextSteps) : [],
-        lifecycle: input.lifecycle ?? "ephemeral",
         tags: input.tags ? [...new Set(input.tags.map((t) => t.trim()).filter(Boolean))] : [],
         anchors: effectiveAnchor
           ? [
@@ -637,17 +562,11 @@ export class TodoStore {
       nextState.todos.push(todo);
       nextState.storeRevision += 1;
 
-      const pendingTargetPaths =
-        todo.lifecycle === "persisted"
-          ? this.markProjectExportsPending(nextState, todo.projectKey, true, input.ensureTargetPaths)
-          : [];
-
       await this.persistAndCommit(nextState);
       return {
         ok: true,
         todo: structuredClone(todo),
         storeRevision: nextState.storeRevision,
-        pendingTargetPaths,
       };
     });
   }
@@ -658,7 +577,6 @@ export class TodoStore {
     StoreMutationResult<{
       todo: ProjectTodo;
       appendedToExisting: boolean;
-      pendingTargetPaths: string[];
     }>
   > {
     return this.enqueue(async () => {
@@ -702,6 +620,12 @@ export class TodoStore {
           existingAnchor.serverId = input.serverId;
         }
       } else {
+        if (input.beforeCommit) {
+          const verified = await input.beforeCommit();
+          if (!verified.ok) {
+            return verified;
+          }
+        }
         todo.anchors.push({
           agentId: input.agentId,
           ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
@@ -733,18 +657,12 @@ export class TodoStore {
       todo.updatedAt = now;
       nextState.storeRevision += 1;
 
-      const pendingTargetPaths =
-        todo.lifecycle === "persisted"
-          ? this.markProjectExportsPending(nextState, todo.projectKey, false, input.ensureTargetPaths)
-          : [];
-
       await this.persistAndCommit(nextState);
       return {
         ok: true,
         todo: structuredClone(todo),
         storeRevision: nextState.storeRevision,
         appendedToExisting: Boolean(existingAnchor),
-        pendingTargetPaths,
       };
     });
   }
@@ -754,8 +672,6 @@ export class TodoStore {
   ): Promise<
     StoreMutationResult<{
       todo: ProjectTodo;
-      lifecycleChanged: boolean;
-      pendingTargetPaths: string[];
     }>
   > {
     return this.enqueue(async () => {
@@ -777,8 +693,7 @@ export class TodoStore {
         };
       }
 
-      const prevLifecycle = todo.lifecycle;
-      // Explicitly copy only business fields; never allow callers to touch server-owned cursor/export state.
+      // Explicitly copy only business fields; never allow callers to touch server-owned cursor/archive state.
       if (input.title !== undefined) {
         const trimmedTitle = input.title.trim();
         if (!trimmedTitle) {
@@ -786,17 +701,11 @@ export class TodoStore {
         }
         todo.title = trimmedTitle;
       }
-      if (input.status !== undefined) {
-        todo.status = input.status;
-      }
       if (input.progressNote !== undefined) {
         todo.progressNote = input.progressNote;
       }
       if (input.nextSteps !== undefined) {
         todo.nextSteps = structuredClone(input.nextSteps);
-      }
-      if (input.lifecycle !== undefined) {
-        todo.lifecycle = input.lifecycle;
       }
       if (input.tags !== undefined) {
         todo.tags = [...new Set(input.tags.map((t) => t.trim()).filter(Boolean))];
@@ -806,28 +715,15 @@ export class TodoStore {
         todo.anchors = todo.anchors.filter((anchor) => !removeSet.has(anchor.agentId));
       }
 
-      const lifecycleChanged = todo.lifecycle !== prevLifecycle;
       todo.revision += 1;
       todo.updatedAt = this.now();
       nextState.storeRevision += 1;
-
-      const pendingTargetPaths =
-        lifecycleChanged || todo.lifecycle === "persisted"
-          ? this.markProjectExportsPending(
-              nextState,
-              todo.projectKey,
-              lifecycleChanged,
-              input.ensureTargetPaths,
-            )
-          : [];
 
       await this.persistAndCommit(nextState);
       return {
         ok: true,
         todo: structuredClone(todo),
         storeRevision: nextState.storeRevision,
-        lifecycleChanged,
-        pendingTargetPaths,
       };
     });
   }
@@ -838,8 +734,6 @@ export class TodoStore {
     StoreMutationResult<{
       deletedId: string;
       deletedProjectKey: string;
-      wasPersisted: boolean;
-      pendingTargetPaths: string[];
     }>
   > {
     return this.enqueue(async () => {
@@ -864,75 +758,43 @@ export class TodoStore {
       nextState.todos.splice(index, 1);
       nextState.storeRevision += 1;
 
-      const wasPersisted = target.lifecycle === "persisted";
-      const pendingTargetPaths = wasPersisted
-        ? this.markProjectExportsPending(nextState, target.projectKey, true, input.ensureTargetPaths)
-        : [];
-
       await this.persistAndCommit(nextState);
       return {
         ok: true,
         deletedId: target.id,
         deletedProjectKey: target.projectKey,
-        wasPersisted,
         storeRevision: nextState.storeRevision,
-        pendingTargetPaths,
       };
     });
   }
 
-  async recordExportResult(
-    input: RecordExportResultInput,
-  ): Promise<StoreMutationResult<{ exportState: ProjectExportState }>> {
+  async markAgentArchived(
+    agentId: string,
+    archivedAt: string,
+  ): Promise<StoreMutationResult<{ changedCount: number }>> {
     return this.enqueue(async () => {
       if (this.readOnly) return this.readonlyError();
-
       const nextState = structuredClone(this.state);
-      const normalizedTarget = normalizePathForPlatform(input.targetPath);
-      const key = makeExportKey(input.projectKey, normalizedTarget);
-      const existing = nextState.projectExports[key];
+      let changedCount = 0;
 
-      let nextEntry: ProjectExportState;
-      if (input.ok) {
-        const exportedHash = input.exportedSetHash ?? input.desiredSetHash;
-        const desiredHash = existing?.desiredSetHash ?? input.desiredSetHash;
-        // Keep pendingExport true if a newer mutation changed desiredSetHash while export was in flight.
-        const stillPending =
-          desiredHash !== undefined && exportedHash !== undefined && desiredHash !== exportedHash;
-        nextEntry = {
-          projectKey: input.projectKey,
-          targetPath: normalizedTarget,
-          pendingExport: stillPending,
-          ...(desiredHash !== undefined ? { desiredSetHash: desiredHash } : {}),
-          ...(exportedHash !== undefined ? { lastExportedSetHash: exportedHash } : {}),
-          lastExportedAt: this.now(),
-        };
-      } else {
-        const desiredHash = input.desiredSetHash ?? existing?.desiredSetHash;
-        nextEntry = {
-          projectKey: input.projectKey,
-          targetPath: normalizedTarget,
-          pendingExport: true,
-          ...(desiredHash !== undefined ? { desiredSetHash: desiredHash } : {}),
-          ...(existing?.lastExportedSetHash !== undefined
-            ? { lastExportedSetHash: existing.lastExportedSetHash }
-            : {}),
-          ...(existing?.lastExportedAt !== undefined ? { lastExportedAt: existing.lastExportedAt } : {}),
-          lastError: input.error || "Markdown export failed.",
-        };
+      for (const todo of nextState.todos) {
+        for (const anchor of todo.anchors) {
+          if (anchor.agentId !== agentId || anchor.archivedAt) continue;
+          anchor.archivedAt = archivedAt;
+          anchor.hasUnsyncedActivity = false;
+          anchor.needsResync = false;
+          changedCount += 1;
+        }
       }
 
-      // Only touch this specific (projectKey, normalizedTargetPath) entry and storeRevision;
-      // never touch other worktree targets or any todo's business revision.
-      nextState.projectExports[key] = nextEntry;
-      nextState.storeRevision += 1;
+      if (changedCount === 0) {
+        return { ok: true, storeRevision: this.state.storeRevision, changedCount: 0 };
+      }
 
+      // Only bump top-level storeRevision so active edits are never interrupted.
+      nextState.storeRevision += 1;
       await this.persistAndCommit(nextState);
-      return {
-        ok: true,
-        storeRevision: nextState.storeRevision,
-        exportState: structuredClone(nextEntry),
-      };
+      return { ok: true, storeRevision: nextState.storeRevision, changedCount };
     });
   }
 
@@ -958,7 +820,7 @@ export class TodoStore {
         const todo = nextState.todos.find((item) => item.id === update.todoId);
         if (!todo) continue;
         const anchor = todo.anchors.find((item) => item.agentId === update.agentId);
-        if (!anchor) continue;
+        if (!anchor || anchor.archivedAt) continue;
         // Discard stale activity updates if the anchor cursor moved while reconciling.
         if (
           ("expectedSyncedEpoch" in update && update.expectedSyncedEpoch !== anchor.syncedEpoch) ||
@@ -1010,6 +872,14 @@ export class TodoStore {
           ok: false,
           code: "not_found",
           message: `Agent "${input.agentId}" is not linked to todo "${input.todoId}".`,
+        };
+      }
+
+      if (anchor.archivedAt) {
+        return {
+          ok: false,
+          code: "validation",
+          message: "该关联对话已归档，不再支持同步。",
         };
       }
 
@@ -1153,6 +1023,122 @@ export class TodoStore {
     });
   }
 
+  async alignNoiseAnchor(input: AlignNoiseAnchorInput): Promise<AlignNoiseAnchorResult> {
+    return this.enqueue(async () => {
+      if (this.readOnly) return this.readonlyError();
+
+      const nextState = structuredClone(this.state);
+      const todo = nextState.todos.find((item) => item.id === input.todoId);
+      if (!todo) {
+        return { ok: false, code: "not_found", message: `Todo "${input.todoId}" was not found.` };
+      }
+
+      const anchor = todo.anchors.find((item) => item.agentId === input.agentId);
+      if (!anchor) {
+        return {
+          ok: false,
+          code: "not_found",
+          message: `Agent "${input.agentId}" is not linked to todo "${input.todoId}".`,
+        };
+      }
+
+      if (anchor.archivedAt) {
+        return {
+          ok: false,
+          code: "validation",
+          message: "该关联对话已归档，不再支持同步。",
+        };
+      }
+
+      if (anchor.needsResync) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "关联对话处于需重校状态，拒绝自动对齐噪声游标。",
+          ...(anchor.syncedEpoch !== undefined ? { currentSyncedEpoch: anchor.syncedEpoch } : {}),
+          ...(anchor.syncedSeq !== undefined ? { currentSyncedSeq: anchor.syncedSeq } : {}),
+        };
+      }
+
+      if (
+        input.expectedSyncedEpoch !== anchor.syncedEpoch ||
+        input.expectedSyncedSeq !== anchor.syncedSeq
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Anchor cursor changed before noise alignment.",
+          ...(anchor.syncedEpoch !== undefined ? { currentSyncedEpoch: anchor.syncedEpoch } : {}),
+          ...(anchor.syncedSeq !== undefined ? { currentSyncedSeq: anchor.syncedSeq } : {}),
+        };
+      }
+
+      if (anchor.syncedEpoch !== undefined && input.targetEpoch !== anchor.syncedEpoch) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: `Refusing silent epoch change ("${anchor.syncedEpoch}" -> "${input.targetEpoch}") during noise alignment.`,
+          currentSyncedEpoch: anchor.syncedEpoch,
+          ...(anchor.syncedSeq !== undefined ? { currentSyncedSeq: anchor.syncedSeq } : {}),
+        };
+      }
+
+      let cursorChanged = false;
+      if (input.noiseUpToSeq !== undefined) {
+        if (anchor.syncedSeq !== undefined && input.noiseUpToSeq < anchor.syncedSeq) {
+          return {
+            ok: false,
+            code: "conflict",
+            message: `Refusing cursor rollback during noise alignment: ${input.noiseUpToSeq} < ${anchor.syncedSeq}.`,
+            ...(anchor.syncedEpoch !== undefined ? { currentSyncedEpoch: anchor.syncedEpoch } : {}),
+            currentSyncedSeq: anchor.syncedSeq,
+          };
+        }
+        if (anchor.syncedEpoch !== input.targetEpoch || anchor.syncedSeq !== input.noiseUpToSeq) {
+          anchor.syncedEpoch = input.targetEpoch;
+          anchor.syncedSeq = input.noiseUpToSeq;
+          anchor.lastSyncedAt = this.now();
+          cursorChanged = true;
+        }
+      }
+
+      let head: TimelineHeadSnapshot;
+      try {
+        head = await input.readHead();
+      } catch (error) {
+        return {
+          ok: false,
+          code: "validation",
+          message: `Failed to read timeline head during noise alignment: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        };
+      }
+
+      const prevUnsynced = anchor.hasUnsyncedActivity;
+      const prevNeedsResync = anchor.needsResync;
+      const evalState = evaluateAnchorTimelineState(anchor, head);
+      anchor.hasUnsyncedActivity = evalState.hasUnsyncedActivity;
+      anchor.needsResync = evalState.needsResync;
+      const activityChanged =
+        anchor.hasUnsyncedActivity !== prevUnsynced || anchor.needsResync !== prevNeedsResync;
+
+      if (cursorChanged || activityChanged) {
+        nextState.storeRevision += 1;
+        await this.persistAndCommit(nextState);
+      }
+
+      return {
+        ok: true,
+        storeRevision: nextState.storeRevision,
+        todo: structuredClone(todo),
+        clearedActivity: !anchor.hasUnsyncedActivity && !anchor.needsResync,
+        ...(anchor.syncedEpoch !== undefined ? { syncedEpoch: anchor.syncedEpoch } : {}),
+        ...(anchor.syncedSeq !== undefined ? { syncedSeq: anchor.syncedSeq } : {}),
+      };
+    });
+  }
+
   async applyAiDiff(input: ApplyAiDiffStoreInput): Promise<ApplyAiDiffStoreResult> {
     return this.enqueue(async () => {
       if (this.readOnly) return this.readonlyError();
@@ -1178,6 +1164,14 @@ export class TodoStore {
           ok: false,
           code: "not_found",
           message: `Agent "${input.agentId}" is not linked to todo "${input.todoId}".`,
+        };
+      }
+
+      if (anchor.archivedAt) {
+        return {
+          ok: false,
+          code: "validation",
+          message: "该关联对话已归档，不再支持同步。",
         };
       }
 
@@ -1228,14 +1222,49 @@ export class TodoStore {
         }
       }
 
+      const seenRemoveIds = new Set<string>();
+      for (const stepId of input.acceptRemoveStepIds ?? []) {
+        if (!stepById.has(stepId)) {
+          return {
+            ok: false,
+            code: "validation",
+            message: `Step ID "${stepId}" does not belong to todo "${input.todoId}".`,
+          };
+        }
+        if (seenCompleteIds.has(stepId)) {
+          return {
+            ok: false,
+            code: "validation",
+            message: `Step ID "${stepId}" cannot be both completed and removed.`,
+          };
+        }
+        seenRemoveIds.add(stepId);
+      }
+
       const cleanedNewSteps = input.acceptNewSteps
-        .map((text) => text.trim())
-        .filter((text) => text.length > 0);
-      if (todo.nextSteps.length + cleanedNewSteps.length > 100) {
+        .map((item) =>
+          typeof item === "string"
+            ? { text: item.trim(), done: false }
+            : { text: item.text.trim(), done: item.done },
+        )
+        .filter((item) => item.text.length > 0);
+      if (todo.nextSteps.length - seenRemoveIds.size + cleanedNewSteps.length > 100) {
         return {
           ok: false,
           code: "validation",
           message: "Adding the selected steps exceeds the 100-step limit.",
+        };
+      }
+
+      const remainingOpenCount = todo.nextSteps.filter(
+        (step) => !seenRemoveIds.has(step.id) && !seenCompleteIds.has(step.id) && !step.done,
+      ).length;
+      const addedOpenCount = cleanedNewSteps.filter((item) => !item.done).length;
+      if (addedOpenCount > 0 && remainingOpenCount + addedOpenCount > MAX_OPEN_AI_STEPS) {
+        return {
+          ok: false,
+          code: "validation",
+          message: "待完成步骤最多保留 3 项，请先完成或移除已有待办后再新增。",
         };
       }
 
@@ -1314,13 +1343,6 @@ export class TodoStore {
         }
       }
 
-      if (input.acceptStatus && input.suggestedStatus !== undefined) {
-        if (input.suggestedStatus !== todo.status) {
-          todo.status = input.suggestedStatus;
-          businessChanged = true;
-        }
-      }
-
       if (input.acceptProgressNote && input.progressNote !== undefined) {
         if (input.progressNote.length > 16000) {
           return {
@@ -1344,11 +1366,19 @@ export class TodoStore {
         }
       }
 
-      for (const text of cleanedNewSteps) {
+      if (seenRemoveIds.size > 0) {
+        const nextLen = todo.nextSteps.length;
+        todo.nextSteps = todo.nextSteps.filter((step) => !seenRemoveIds.has(step.id));
+        if (todo.nextSteps.length !== nextLen) {
+          businessChanged = true;
+        }
+      }
+
+      for (const item of cleanedNewSteps) {
         todo.nextSteps.push({
           id: `step-${crypto.randomUUID().slice(0, 8)}`,
-          text: text.slice(0, 500),
-          done: false,
+          text: item.text.slice(0, 500),
+          done: item.done,
           source: "ai",
           updatedAt: now,
         });
@@ -1374,18 +1404,9 @@ export class TodoStore {
       const activityChanged =
         anchor.hasUnsyncedActivity !== prevUnsynced || anchor.needsResync !== prevNeedsResync;
 
-      let pendingTargetPaths: string[] = [];
       if (businessChanged) {
         todo.revision += 1;
         todo.updatedAt = now;
-        if (todo.lifecycle === "persisted") {
-          pendingTargetPaths = this.markProjectExportsPending(
-            nextState,
-            todo.projectKey,
-            false,
-            input.ensureTargetPaths,
-          );
-        }
       }
 
       if (businessChanged || cursorAdvanced || activityChanged) {
@@ -1399,7 +1420,6 @@ export class TodoStore {
         todo: structuredClone(todo),
         cursorAdvanced,
         businessChanged,
-        pendingTargetPaths,
         ...(anchor.syncedEpoch !== undefined ? { syncedEpoch: anchor.syncedEpoch } : {}),
         ...(anchor.syncedSeq !== undefined ? { syncedSeq: anchor.syncedSeq } : {}),
         hasUnsyncedActivity: anchor.hasUnsyncedActivity,

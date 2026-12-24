@@ -1,8 +1,20 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type {
+  PluginClientContext,
+  PluginWorkspacePanelProps,
+} from "@getpaseo/plugin/client";
 import { TodosComposerPill } from "./client/CaptureControls";
+import {
+  ensureTodoPanelInExplorer,
+  resetEnsuredWorkspaces,
+} from "./client/explorer-auto-open";
 import { SettingsScreen } from "./client/SettingsScreen";
-import { TodoPanel, todoPanelParamsSchema } from "./client/TodoPanel";
+import {
+  TodoPanel,
+  todoPanelParamsSchema,
+  type TodoPanelParams,
+} from "./client/TodoPanel";
 import { watchStore } from "./client/watch-store";
+import { TODOFLOW_ICON } from "./shared/brand-icon";
 import {
   projectResolveRpc,
   todosLinkAgentRpc,
@@ -72,13 +84,67 @@ export default function contribute(client: PluginClientContext) {
 
   connectWatch();
 
+  let stopWorkspaceObserver: (() => void) | null = null;
+  let releaseWorkspaceSubscription: (() => Promise<void>) | null = null;
+
+  const ensureWorkspace = (ws: {
+    id: string;
+    archivingAt?: string | null;
+    background?: boolean;
+    internal?: boolean;
+  }) => {
+    if (disposed || ws.archivingAt || ws.background || ws.internal) return;
+    ensureTodoPanelInExplorer(client.workspaceLayout(ws.id), ws.id);
+  };
+
+  try {
+    if (typeof client.paseo?.workspaces?.list === "function") {
+      void client.paseo.workspaces
+        .list({ subscribe: {} })
+        .then((res) => {
+          if (disposed) {
+            void res.subscription?.release?.().catch(() => undefined);
+            return;
+          }
+          for (const ws of res.entries) {
+            ensureWorkspace(ws);
+          }
+          if (res.subscription) {
+            releaseWorkspaceSubscription = () => res.subscription.release();
+            stopWorkspaceObserver = res.subscription.subscribe({
+              snapshot(snapshot) {
+                for (const ws of snapshot.entries) {
+                  ensureWorkspace(ws);
+                }
+              },
+              update(message) {
+                if (
+                  message.type === "workspace_update" &&
+                  message.payload.kind === "upsert"
+                ) {
+                  ensureWorkspace(message.payload.workspace);
+                }
+              },
+            });
+          }
+        })
+        .catch(() => undefined);
+    }
+  } catch {
+    // Non-fatal: composer pill mount will still ensure the Explorer tab for active workspaces.
+  }
+
+  function TodoPanelWithSettings(props: PluginWorkspacePanelProps<TodoPanelParams>) {
+    return <TodoPanel {...props} onOpenSettings={() => client.openSettings("settings")} />;
+  }
+
   const stopPanel = client.addWorkspacePanel({
     id: PANEL_ID,
     title: "TodoFlow",
-    icon: "ListTodo",
+    icon: TODOFLOW_ICON,
     locations: ["explorer"],
     params: todoPanelParamsSchema,
-    Component: TodoPanel,
+    Component: TodoPanelWithSettings,
   });
 
   const stopPill = client.addComposerPillItem({
@@ -133,15 +199,14 @@ export default function contribute(client: PluginClientContext) {
         return;
       }
 
-      const unfinishedLinked = snapshot.todos.filter(
+      const activeLinked = snapshot.todos.filter(
         (todo) =>
           todo.projectKey === projectKey &&
-          todo.status !== "done" &&
-          todo.anchors.some((anchor) => anchor.agentId === agent.id),
+          todo.anchors.some((anchor) => anchor.agentId === agent.id && !anchor.archivedAt),
       );
 
-      if (unfinishedLinked.length === 1 && trimmedArgs.length > 0) {
-        const target = unfinishedLinked[0];
+      if (activeLinked.length === 1 && trimmedArgs.length > 0) {
+        const target = activeLinked[0];
         try {
           const res = await rpc(todosLinkAgentRpc, {
             todoId: target.id,
@@ -181,7 +246,7 @@ export default function contribute(client: PluginClientContext) {
         }
       }
 
-      if (unfinishedLinked.length > 1) {
+      if (activeLinked.length > 1) {
         workspaceLayout.open(
           {
             panelId: PANEL_ID,
@@ -213,7 +278,7 @@ export default function contribute(client: PluginClientContext) {
   const stopCommand = client.addCommandCenterItem({
     id: "open-todos",
     title: "打开 TodoFlow",
-    icon: "ListTodo",
+    icon: TODOFLOW_ICON,
     context: "workspace",
     keywords: ["todoflow", "todo", "todos", "task", "待办"],
     onSelect({ workspaceLayout }) {
@@ -224,7 +289,7 @@ export default function contribute(client: PluginClientContext) {
   const stopSettings = client.addSettingsScreen({
     id: "settings",
     title: "TodoFlow",
-    icon: "ListTodo",
+    icon: TODOFLOW_ICON,
     Component: SettingsScreen,
   });
 
@@ -241,6 +306,11 @@ export default function contribute(client: PluginClientContext) {
     stopPanel();
     stopWatch?.();
     stopWatch = null;
+    stopWorkspaceObserver?.();
+    stopWorkspaceObserver = null;
+    void releaseWorkspaceSubscription?.().catch(() => undefined);
+    releaseWorkspaceSubscription = null;
+    resetEnsuredWorkspaces();
     watchStore.reset();
   };
 }

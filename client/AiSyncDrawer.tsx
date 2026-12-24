@@ -21,9 +21,9 @@ import {
   type AiSyncDiffOutput,
   type HistoryScope,
 } from "../shared/contracts";
-import type { ContextLevel, PlanStep, ProjectTodo, TodoStatus } from "../shared/schema";
+import type { ContextLevel, PlanStep, ProjectTodo } from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
-import { STATUS_LABELS, STATUS_OPTIONS, makeStepId } from "./watch-store";
+import { makeStepId } from "./watch-store";
 
 type ReadyPreview = Extract<AiPreviewContextOutput, { ok: true }>;
 type ReadyNewDraft = Extract<AiDraftNewOutput, { ok: true }>;
@@ -129,15 +129,14 @@ export function AiSyncDrawer({
 
   const [newDraft, setNewDraft] = useState<ReadyNewDraft | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
-  const [draftStatus, setDraftStatus] = useState<TodoStatus>("in_progress");
   const [draftNote, setDraftNote] = useState("");
   const [draftSteps, setDraftSteps] = useState<{ text: string; done: boolean; keep: boolean }[]>([]);
 
   const [syncResult, setSyncResult] = useState<ReadySyncDiff | null>(null);
   const [acceptTitle, setAcceptTitle] = useState(false);
-  const [acceptStatus, setAcceptStatus] = useState(false);
   const [acceptProgressNote, setAcceptProgressNote] = useState(true);
   const [acceptCompleteIds, setAcceptCompleteIds] = useState<ReadonlySet<string>>(new Set());
+  const [acceptRemoveIds, setAcceptRemoveIds] = useState<ReadonlySet<string>>(new Set());
   const [acceptNewStepIndexes, setAcceptNewStepIndexes] = useState<ReadonlySet<number>>(new Set());
 
   const [skipOversizedTurn, setSkipOversizedTurn] = useState(false);
@@ -438,7 +437,6 @@ export function AiSyncDrawer({
         }
         setNewDraft(res);
         setDraftTitle(res.draft.title);
-        setDraftStatus(res.draft.status);
         setDraftNote(res.draft.progressNote);
         setDraftSteps(res.draft.nextSteps.map((step) =>
           typeof step === "string" ? { text: step, done: false, keep: true } : { ...step, keep: true },
@@ -453,9 +451,9 @@ export function AiSyncDrawer({
         }
         setSyncResult(res);
         setAcceptTitle(false);
-        setAcceptStatus(false);
         setAcceptProgressNote(false);
         setAcceptCompleteIds(new Set(res.diff.completeStepIds));
+        setAcceptRemoveIds(new Set(res.diff.removeStepIds));
         setAcceptNewStepIndexes(new Set());
         setPreview(null);
       }
@@ -492,10 +490,8 @@ export function AiSyncDrawer({
         projectName,
         workspaceId,
         title: trimmedTitle,
-        status: draftStatus,
         progressNote: draftNote,
         nextSteps,
-        lifecycle: "ephemeral",
         anchor: {
           agentId: newDraft.anchorAgentId,
           workspaceId,
@@ -538,9 +534,9 @@ export function AiSyncDrawer({
         expectedSyncedEpoch: syncResult.expectedSyncedEpoch,
         expectedSyncedSeq: syncResult.expectedSyncedSeq,
         acceptTitle,
-        acceptStatus,
         acceptProgressNote,
         acceptCompleteStepIds: [...acceptCompleteIds],
+        acceptRemoveStepIds: [...acceptRemoveIds],
         acceptNewSteps: selectedNewSteps,
         skipOversizedTurn,
         deferCursorAdvance,
@@ -565,6 +561,15 @@ export function AiSyncDrawer({
 
   function toggleCompleteId(stepId: string) {
     setAcceptCompleteIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(stepId)) next.delete(stepId);
+      else next.add(stepId);
+      return next;
+    });
+  }
+
+  function toggleRemoveId(stepId: string) {
+    setAcceptRemoveIds((prev) => {
       const next = new Set(prev);
       if (next.has(stepId)) next.delete(stepId);
       else next.add(stepId);
@@ -620,7 +625,7 @@ export function AiSyncDrawer({
                 <Text style={styles.label}>目标任务</Text>
                 <Text style={[styles.bodyText, { fontWeight: "600" }]}>{todo.title}</Text>
                 <Text style={styles.metaText}>
-                  rev {todo.revision} · {STATUS_LABELS[todo.status]} · 会话：
+                  rev {todo.revision} · 会话：
                   {selectedAgentTitle || selectedAgentId}
                 </Text>
               </View>
@@ -664,7 +669,7 @@ export function AiSyncDrawer({
                     <Text
                       style={selectedProfileId === "" ? styles.chipTextActive : styles.chipText}
                     >
-                      按项目/默认路由
+                      全局默认方案
                     </Text>
                   </Pressable>
                   {profiles.map((profile) => {
@@ -747,7 +752,7 @@ export function AiSyncDrawer({
                   })}
                 </View>
                 <Text style={styles.metaText}>
-                  云端/公网模型首次默认 L1，本地回环/私网模型默认 L2。L2 仅含只读项目摘要，严禁读取 todolist.md 或其他未沉淀私有任务。
+                  云端/公网模型首次默认 L1，本地回环/私网模型默认 L2。L2 仅含只读项目摘要（目录树、Git 状态、近期提交、README 片段）。
                 </Text>
               </View>
             ) : null}
@@ -983,22 +988,6 @@ export function AiSyncDrawer({
               placeholderTextColor={theme.colors.foregroundMuted}
             />
 
-            <Text style={styles.label}>状态</Text>
-            <View style={styles.wrapRow}>
-              {STATUS_OPTIONS.map((opt) => (
-                <Pressable
-                  key={opt.value}
-                  accessibilityRole="button"
-                  style={[styles.chip, draftStatus === opt.value ? styles.chipActive : null]}
-                  onPress={() => setDraftStatus(opt.value)}
-                >
-                  <Text style={draftStatus === opt.value ? styles.chipTextActive : styles.chipText}>
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-
             <Text style={styles.label}>进度快照</Text>
             <TextInput
               value={draftNote}
@@ -1148,38 +1137,6 @@ export function AiSyncDrawer({
               </Pressable>
             ) : null}
 
-            {syncResult.diff.suggestedStatus &&
-            syncResult.diff.suggestedStatus !== syncResult.currentTodo.status ? (
-              <Pressable
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: acceptStatus }}
-                style={
-                  syncResult.diff.suggestedStatus === "done" ||
-                  syncResult.diff.suggestedStatus === "blocked"
-                    ? styles.warnBox
-                    : styles.card
-                }
-                onPress={() => setAcceptStatus((prev) => !prev)}
-              >
-                <View style={styles.row}>
-                  <Icon
-                    name={acceptStatus ? "CheckSquare" : "Square"}
-                    size={16}
-                    color={
-                      syncResult.diff.suggestedStatus === "done" ||
-                      syncResult.diff.suggestedStatus === "blocked"
-                        ? theme.colors.statusWarning
-                        : theme.colors.accent
-                    }
-                  />
-                  <Text style={[styles.bodyText, { fontWeight: "600" }]}>
-                    采纳状态变更：{STATUS_LABELS[syncResult.currentTodo.status]} →{" "}
-                    {STATUS_LABELS[syncResult.diff.suggestedStatus]}
-                  </Text>
-                </View>
-              </Pressable>
-            ) : null}
-
             <Pressable
               accessibilityRole="checkbox"
               accessibilityState={{ checked: acceptProgressNote }}
@@ -1225,11 +1182,51 @@ export function AiSyncDrawer({
               </View>
             ) : null}
 
+            {syncResult.diff.removeStepIds.length > 0 ? (
+              <View style={styles.warnBox}>
+                <Text style={[styles.warnText, { fontWeight: "600" }]}>
+                  建议移除过时步骤
+                </Text>
+                {syncResult.diff.removeStepIds.map((stepId) => {
+                  const step = syncResult.currentTodo.nextSteps.find((s) => s.id === stepId);
+                  const checked = acceptRemoveIds.has(stepId);
+                  return (
+                    <Pressable
+                      key={stepId}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked }}
+                      style={styles.row}
+                      onPress={() => toggleRemoveId(stepId)}
+                    >
+                      <Icon
+                        name={checked ? "CheckSquare" : "Square"}
+                        size={16}
+                        color={checked ? theme.colors.statusWarning : theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        style={[
+                          styles.bodyText,
+                          {
+                            flex: 1,
+                            textDecorationLine: checked ? "line-through" : "none",
+                          },
+                        ]}
+                      >
+                        {step?.text ?? stepId}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
+
             {syncResult.diff.newSteps.length > 0 ? (
               <View style={styles.card}>
-                <Text style={[styles.bodyText, { fontWeight: "600" }]}>建议新增后续步骤</Text>
-                {syncResult.diff.newSteps.map((stepText, idx) => {
+                <Text style={[styles.bodyText, { fontWeight: "600" }]}>建议新增步骤</Text>
+                {syncResult.diff.newSteps.map((stepItem, idx) => {
                   const checked = acceptNewStepIndexes.has(idx);
+                  const stepText = typeof stepItem === "string" ? stepItem : stepItem.text;
+                  const stepDone = typeof stepItem === "string" ? false : stepItem.done;
                   return (
                     <Pressable
                       key={idx}
@@ -1243,7 +1240,9 @@ export function AiSyncDrawer({
                         size={16}
                         color={checked ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
-                      <Text style={[styles.bodyText, { flex: 1 }]}>{stepText}</Text>
+                      <Text style={[styles.bodyText, { flex: 1 }]}>
+                        {stepDone ? `[已完成] ${stepText}` : stepText}
+                      </Text>
                     </Pressable>
                   );
                 })}
