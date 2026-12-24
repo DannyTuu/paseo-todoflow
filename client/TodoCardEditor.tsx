@@ -1,0 +1,986 @@
+import {
+  useAgent,
+  useAgents,
+  useRpc,
+  type AgentRef,
+  type PluginWorkspacePanelProps,
+} from "@getpaseo/plugin/client";
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import {
+  todosDeleteRpc,
+  todosLinkAgentRpc,
+  todosMarkReadRpc,
+  todosUpdateRpc,
+  type MarkdownExportResult,
+} from "../shared/contracts";
+import type { PlanStep, ProjectTodo, TodoAnchor, TodoLifecycle, TodoStatus } from "../shared/schema";
+import {
+  STATUS_OPTIONS,
+  formatShortDate,
+  makeStepId,
+} from "./watch-store";
+
+interface AgentOptionRowProps {
+  agentRef: AgentRef;
+  alreadyLinked: boolean;
+  disabled: boolean;
+  theme: PluginWorkspacePanelProps["theme"];
+  onSelect: (agentId: string, title: string | undefined) => void;
+}
+
+function AgentOptionRow({
+  agentRef,
+  alreadyLinked,
+  disabled,
+  theme,
+  onSelect,
+}: AgentOptionRowProps) {
+  const title = useAgent(agentRef, (agent) => agent.title);
+  const status = useAgent(agentRef, (agent) => agent.status);
+  const fontSm = theme.fontSize?.sm ?? 12;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      disabled={disabled || alreadyLinked}
+      onPress={() => onSelect(agentRef.id, title ?? undefined)}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        paddingVertical: 8,
+        paddingHorizontal: 10,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        opacity: alreadyLinked ? 0.5 : 1,
+      }}
+    >
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text
+          numberOfLines={1}
+          style={{ color: theme.colors.foreground, fontSize: fontSm, fontWeight: "500" }}
+        >
+          {title || agentRef.id}
+        </Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, fontSm - 1) }}>
+          {agentRef.id.slice(0, 12)} · {status ?? "unknown"}
+        </Text>
+      </View>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
+        {alreadyLinked ? "已关联" : "关联"}
+      </Text>
+    </Pressable>
+  );
+}
+
+export interface TodoCardEditorProps {
+  todo: ProjectTodo;
+  workspaceId: string;
+  focusedAgentId: string | null;
+  focusedAgentTitle: string | null;
+  hostId: string;
+  readOnly: boolean;
+  theme: PluginWorkspacePanelProps["theme"];
+  layout: PluginWorkspacePanelProps["layout"];
+  navigation: PluginWorkspacePanelProps["navigation"];
+  onClose: () => void;
+  onExportResult?: (results: MarkdownExportResult[]) => void;
+  onOpenAiSync?: (agentId: string, agentTitle?: string | null) => void;
+}
+
+export function TodoCardEditor({
+  todo,
+  workspaceId,
+  focusedAgentId,
+  focusedAgentTitle,
+  hostId,
+  readOnly,
+  theme,
+  layout,
+  navigation,
+  onClose,
+  onExportResult,
+  onOpenAiSync,
+}: TodoCardEditorProps) {
+  const updateTodo = useRpc(todosUpdateRpc);
+  const linkAgent = useRpc(todosLinkAgentRpc);
+  const markRead = useRpc(todosMarkReadRpc);
+  const deleteTodo = useRpc(todosDeleteRpc);
+
+  const [baseRevision, setBaseRevision] = useState(todo.revision);
+  const [title, setTitle] = useState(todo.title);
+  const [status, setStatus] = useState<TodoStatus>(todo.status);
+  const [lifecycle, setLifecycle] = useState<TodoLifecycle>(todo.lifecycle);
+  const [tagsText, setTagsText] = useState(todo.tags.join(", "));
+  const [progressNote, setProgressNote] = useState(todo.progressNote);
+  const [nextSteps, setNextSteps] = useState<PlanStep[]>(todo.nextSteps);
+  const [newStepText, setNewStepText] = useState("");
+  const [showAgentPicker, setShowAgentPicker] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const [busy, setBusy] = useState(false);
+  const [markingAgentId, setMarkingAgentId] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [conflictRev, setConflictRev] = useState<number | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const workspaceAgentRefs = useAgents({
+    where: (agent) => agent.workspaceId === workspaceId && !agent.background,
+  });
+
+  const remoteChanged = todo.revision !== baseRevision;
+  const canOpenAgent = typeof navigation?.openAgent === "function";
+
+  const linkedAgentIds = useMemo(
+    () => new Set(todo.anchors.map((anchor) => anchor.agentId)),
+    [todo.anchors],
+  );
+
+  const styles = useMemo(() => {
+    const pad = layout.compact ? 12 : 16;
+    const fontBase = theme.fontSize?.base ?? 14;
+    const fontSm = theme.fontSize?.sm ?? 12;
+    const fontLg = theme.fontSize?.lg ?? 16;
+    return {
+      root: {
+        flex: 1,
+        backgroundColor: theme.colors.surface0,
+      },
+      content: {
+        padding: pad,
+        gap: 12,
+        paddingBottom: 32,
+      },
+      header: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: 8,
+      },
+      headerTitle: {
+        color: theme.colors.foreground,
+        fontSize: fontLg,
+        fontWeight: "600" as const,
+        flex: 1,
+      },
+      card: {
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        borderRadius: 8,
+        padding: 12,
+        gap: 10,
+      },
+      label: {
+        color: theme.colors.foregroundMuted,
+        fontSize: fontSm,
+        fontWeight: "500" as const,
+      },
+      input: {
+        color: theme.colors.foreground,
+        fontSize: fontBase,
+        backgroundColor: theme.colors.surface0,
+        borderColor: theme.colors.border,
+        borderWidth: 1,
+        borderRadius: 6,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+      },
+      multilineInput: {
+        color: theme.colors.foreground,
+        fontSize: fontSm,
+        backgroundColor: theme.colors.surface0,
+        borderColor: theme.colors.border,
+        borderWidth: 1,
+        borderRadius: 6,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        minHeight: 110,
+        textAlignVertical: "top" as const,
+      },
+      chipRow: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        gap: 6,
+      },
+      chip: {
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+      },
+      chipActive: {
+        borderColor: theme.colors.accent,
+        backgroundColor: theme.colors.accent,
+      },
+      chipText: {
+        color: theme.colors.foreground,
+        fontSize: fontSm,
+      },
+      chipTextActive: {
+        color: theme.colors.accentForeground,
+        fontSize: fontSm,
+        fontWeight: "600" as const,
+      },
+      primaryBtn: {
+        backgroundColor: theme.colors.accent,
+        borderRadius: 6,
+        paddingHorizontal: 14,
+        paddingVertical: 8,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      primaryBtnText: {
+        color: theme.colors.accentForeground,
+        fontSize: fontSm,
+        fontWeight: "600" as const,
+      },
+      secondaryBtn: {
+        backgroundColor: theme.colors.surface2,
+        borderColor: theme.colors.border,
+        borderWidth: 1,
+        borderRadius: 6,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      secondaryBtnText: {
+        color: theme.colors.foreground,
+        fontSize: fontSm,
+      },
+      dangerBtn: {
+        borderColor: theme.colors.statusDanger,
+        borderWidth: 1,
+        borderRadius: 6,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      dangerText: {
+        color: theme.colors.statusDanger,
+        fontSize: fontSm,
+      },
+      warnBox: {
+        backgroundColor: theme.colors.surface1,
+        borderColor: theme.colors.statusWarning,
+        borderWidth: 1,
+        borderRadius: 8,
+        padding: 10,
+        gap: 6,
+      },
+      warnText: {
+        color: theme.colors.statusWarning,
+        fontSize: fontSm,
+      },
+      errorBox: {
+        backgroundColor: theme.colors.surface1,
+        borderColor: theme.colors.statusDanger,
+        borderWidth: 1,
+        borderRadius: 8,
+        padding: 10,
+        gap: 6,
+      },
+      okText: {
+        color: theme.colors.statusSuccess,
+        fontSize: fontSm,
+      },
+      row: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+      },
+      stepItem: {
+        backgroundColor: theme.colors.surface0,
+        borderColor: theme.colors.border,
+        borderWidth: 1,
+        borderRadius: 6,
+        padding: 8,
+        gap: 6,
+      },
+      fontSm,
+      fontBase,
+    };
+  }, [theme, layout.compact]);
+
+  function reloadFromLatest() {
+    setBaseRevision(todo.revision);
+    setTitle(todo.title);
+    setStatus(todo.status);
+    setLifecycle(todo.lifecycle);
+    setTagsText(todo.tags.join(", "));
+    setProgressNote(todo.progressNote);
+    setNextSteps(todo.nextSteps);
+    setConflictRev(null);
+    setErrorMsg(null);
+    setStatusMsg("已刷新为最新版本。");
+  }
+
+  function addStep() {
+    const trimmed = newStepText.trim();
+    if (!trimmed) return;
+    if (nextSteps.length >= 100) {
+      setErrorMsg("最多支持 100 条后续计划步骤。");
+      return;
+    }
+    setNextSteps((prev) => [
+      ...prev,
+      {
+        id: makeStepId(),
+        text: trimmed,
+        done: false,
+        source: "manual",
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    setNewStepText("");
+  }
+
+  function toggleStep(id: string) {
+    const now = new Date().toISOString();
+    setNextSteps((prev) =>
+      prev.map((step) => (step.id === id ? { ...step, done: !step.done, updatedAt: now } : step)),
+    );
+  }
+
+  function updateStepText(id: string, text: string) {
+    const now = new Date().toISOString();
+    setNextSteps((prev) =>
+      prev.map((step) => (step.id === id ? { ...step, text, updatedAt: now } : step)),
+    );
+  }
+
+  function moveStep(index: number, delta: -1 | 1) {
+    const targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= nextSteps.length) return;
+    setNextSteps((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(targetIndex, 0, item);
+      return copy;
+    });
+  }
+
+  function removeStep(id: string) {
+    setNextSteps((prev) => prev.filter((step) => step.id !== id));
+  }
+
+  async function handleSave() {
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) {
+      setErrorMsg("任务标题不能为空。");
+      return;
+    }
+    const cleanedSteps = nextSteps
+      .map((s) => ({ ...s, text: s.text.trim() }))
+      .filter((s) => s.text.length > 0);
+    const parsedTags = tagsText
+      .split(/[,，]/)
+      .map((t) => t.trim())
+      .filter((t) => t.length > 0)
+      .slice(0, 20);
+
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setConflictRev(null);
+    try {
+      const result = await updateTodo({
+        id: todo.id,
+        expectedRevision: baseRevision,
+        workspaceId,
+        title: trimmedTitle,
+        status,
+        lifecycle,
+        tags: parsedTags,
+        progressNote,
+        nextSteps: cleanedSteps,
+      });
+      if (!result.ok) {
+        if (result.code === "conflict") {
+          setConflictRev(result.currentRevision ?? todo.revision);
+        }
+        setErrorMsg(result.message);
+        return;
+      }
+      setBaseRevision(result.todo.revision);
+      setNextSteps(result.todo.nextSteps);
+      setTagsText(result.todo.tags.join(", "));
+      setStatusMsg(`已保存（rev ${result.todo.revision}）`);
+      if (result.exportResults && result.exportResults.length > 0) {
+        onExportResult?.(result.exportResults);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLinkAgent(agentId: string, chatTitle?: string) {
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setConflictRev(null);
+    try {
+      const result = await linkAgent({
+        todoId: todo.id,
+        expectedRevision: baseRevision,
+        agentId,
+        workspaceId,
+        serverId: hostId,
+        chatTitle,
+      });
+      if (!result.ok) {
+        if (result.code === "conflict") {
+          setConflictRev(result.currentRevision ?? todo.revision);
+        }
+        setErrorMsg(result.message);
+        return;
+      }
+      setBaseRevision(result.todo.revision);
+      setShowAgentPicker(false);
+      setStatusMsg("已关联会话。");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleMarkAnchorRead(anchor: TodoAnchor) {
+    if (readOnly) return;
+    setMarkingAgentId(anchor.agentId);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const result = await markRead({
+        todoId: todo.id,
+        agentId: anchor.agentId,
+        expectedSyncedEpoch: anchor.syncedEpoch,
+        expectedSyncedSeq: anchor.syncedSeq,
+        confirmBaselineReset: anchor.needsResync,
+      });
+      if (!result.ok) {
+        setErrorMsg(result.message);
+        return;
+      }
+      // Deliberately keep baseRevision untouched: mark-read only bumps storeRevision, never todo.revision.
+      setStatusMsg(
+        anchor.needsResync
+          ? `已确认「${anchor.chatTitle || anchor.agentId}」新基线（未改变卡片 rev ${baseRevision}）。`
+          : `已标记「${anchor.chatTitle || anchor.agentId}」为已阅（未改变卡片 rev ${baseRevision}）。`,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMarkingAgentId((prev) => (prev === anchor.agentId ? null : prev));
+    }
+  }
+
+  async function handleUnlinkAgent(agentId: string) {
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setConflictRev(null);
+    try {
+      const result = await updateTodo({
+        id: todo.id,
+        expectedRevision: baseRevision,
+        workspaceId,
+        removeAnchorAgentIds: [agentId],
+      });
+      if (!result.ok) {
+        if (result.code === "conflict") {
+          setConflictRev(result.currentRevision ?? todo.revision);
+        }
+        setErrorMsg(result.message);
+        return;
+      }
+      setBaseRevision(result.todo.revision);
+      setStatusMsg("已移除关联会话。");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDelete() {
+    setBusy(true);
+    setErrorMsg(null);
+    setConflictRev(null);
+    try {
+      const result = await deleteTodo({
+        id: todo.id,
+        expectedRevision: baseRevision,
+        workspaceId,
+      });
+      if (!result.ok) {
+        if (result.code === "conflict") {
+          setConflictRev(result.currentRevision ?? todo.revision);
+        }
+        setErrorMsg(result.message);
+        return;
+      }
+      if (result.exportResults.length > 0) {
+        onExportResult?.(result.exportResults);
+      }
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <ScrollView style={styles.root} contentContainerStyle={styles.content}>
+      <View style={styles.header}>
+        <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onClose}>
+          <View style={styles.row}>
+            <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
+            <Text style={styles.secondaryBtnText}>返回列表</Text>
+          </View>
+        </Pressable>
+        <Text numberOfLines={1} style={styles.headerTitle}>
+          编辑任务 · rev {baseRevision}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          style={[styles.primaryBtn, { opacity: busy || readOnly ? 0.5 : 1 }]}
+          disabled={busy || readOnly}
+          onPress={() => void handleSave()}
+        >
+          <Text style={styles.primaryBtnText}>{busy ? "保存中..." : "保存"}</Text>
+        </Pressable>
+      </View>
+
+      {remoteChanged || conflictRev !== null ? (
+        <View style={styles.warnBox}>
+          <Text style={styles.warnText}>
+            {conflictRev !== null
+              ? `版本冲突：本地基线 rev ${baseRevision}，服务端当前为 rev ${conflictRev}。请刷新后重新编辑。`
+              : `此任务已在其他位置更新（当前 rev ${todo.revision}，你正在编辑 rev ${baseRevision}）。`}
+          </Text>
+          <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={reloadFromLatest}>
+            <Text style={styles.secondaryBtnText}>刷新为最新版本</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {errorMsg ? (
+        <View style={styles.errorBox}>
+          <Text style={styles.dangerText}>{errorMsg}</Text>
+        </View>
+      ) : null}
+      {statusMsg ? <Text style={styles.okText}>{statusMsg}</Text> : null}
+
+      <View style={styles.card}>
+        <Text style={styles.label}>标题</Text>
+        <TextInput
+          value={title}
+          onChangeText={setTitle}
+          placeholder="任务标题"
+          placeholderTextColor={theme.colors.foregroundMuted}
+          editable={!readOnly}
+          style={styles.input}
+        />
+
+        <Text style={styles.label}>状态</Text>
+        <View style={styles.chipRow}>
+          {STATUS_OPTIONS.map((opt) => {
+            const active = status === opt.value;
+            return (
+              <Pressable
+                key={opt.value}
+                accessibilityRole="button"
+                disabled={readOnly}
+                style={[styles.chip, active ? styles.chipActive : null]}
+                onPress={() => setStatus(opt.value)}
+              >
+                <Text style={active ? styles.chipTextActive : styles.chipText}>{opt.label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Text style={styles.label}>持久化级别</Text>
+        <View style={styles.chipRow}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={readOnly}
+            style={[styles.chip, lifecycle === "ephemeral" ? styles.chipActive : null]}
+            onPress={() => setLifecycle("ephemeral")}
+          >
+            <Text style={lifecycle === "ephemeral" ? styles.chipTextActive : styles.chipText}>
+              仅插件保存
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            disabled={readOnly}
+            style={[styles.chip, lifecycle === "persisted" ? styles.chipActive : null]}
+            onPress={() => setLifecycle("persisted")}
+          >
+            <Text style={lifecycle === "persisted" ? styles.chipTextActive : styles.chipText}>
+              已导出到项目
+            </Text>
+          </Pressable>
+        </View>
+        {lifecycle === "ephemeral" && todo.lifecycle === "persisted" ? (
+          <Text style={styles.warnText}>
+            取消沉淀保存后，重新导出时该条目将从受控区块移除。
+          </Text>
+        ) : null}
+
+        <Text style={styles.label}>标签（逗号分隔）</Text>
+        <TextInput
+          value={tagsText}
+          onChangeText={setTagsText}
+          placeholder="例如: export, bugfix"
+          placeholderTextColor={theme.colors.foregroundMuted}
+          editable={!readOnly}
+          style={styles.input}
+        />
+
+        <Text style={styles.label}>当前进度快照（支持多行 Markdown）</Text>
+        <TextInput
+          value={progressNote}
+          onChangeText={setProgressNote}
+          placeholder="记录关键结论、定位参数与已踩坑点..."
+          placeholderTextColor={theme.colors.foregroundMuted}
+          multiline
+          editable={!readOnly}
+          style={styles.multilineInput}
+        />
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.label}>后续计划 Checklist（{nextSteps.length}）</Text>
+        {nextSteps.map((step, index) => (
+          <View key={step.id} style={styles.stepItem}>
+            <View style={styles.row}>
+              <Pressable
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: step.done }}
+                disabled={readOnly}
+                onPress={() => toggleStep(step.id)}
+                style={{ padding: 4 }}
+              >
+                <Icon
+                  name={step.done ? "CheckSquare" : "Square"}
+                  size={16}
+                  color={step.done ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
+                />
+              </Pressable>
+              <TextInput
+                value={step.text}
+                onChangeText={(text) => updateStepText(step.id, text)}
+                editable={!readOnly}
+                multiline
+                style={{
+                  flex: 1,
+                  color: step.done ? theme.colors.foregroundMuted : theme.colors.foreground,
+                  fontSize: styles.fontSm,
+                  paddingVertical: 2,
+                }}
+              />
+            </View>
+            <View style={[styles.row, { justifyContent: "space-between" }]}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, styles.fontSm - 1) }}>
+                来源：{step.source === "ai" ? "AI" : "手动"}
+              </Text>
+              <View style={styles.row}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={readOnly || index === 0}
+                  onPress={() => moveStep(index, -1)}
+                  style={[styles.secondaryBtn, { opacity: index === 0 ? 0.4 : 1, paddingHorizontal: 8, paddingVertical: 4 }]}
+                >
+                  <Text style={styles.secondaryBtnText}>上移</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={readOnly || index === nextSteps.length - 1}
+                  onPress={() => moveStep(index, 1)}
+                  style={[styles.secondaryBtn, { opacity: index === nextSteps.length - 1 ? 0.4 : 1, paddingHorizontal: 8, paddingVertical: 4 }]}
+                >
+                  <Text style={styles.secondaryBtnText}>下移</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={readOnly}
+                  onPress={() => removeStep(step.id)}
+                  style={[styles.dangerBtn, { paddingHorizontal: 8, paddingVertical: 4 }]}
+                >
+                  <Text style={styles.dangerText}>删除</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        ))}
+
+        <View style={styles.row}>
+          <TextInput
+            value={newStepText}
+            onChangeText={setNewStepText}
+            placeholder="添加下一步计划..."
+            placeholderTextColor={theme.colors.foregroundMuted}
+            editable={!readOnly}
+            onSubmitEditing={addStep}
+            style={[styles.input, { flex: 1, fontSize: styles.fontSm, paddingVertical: 6 }]}
+          />
+          <Pressable
+            accessibilityRole="button"
+            disabled={readOnly}
+            style={styles.secondaryBtn}
+            onPress={addStep}
+          >
+            <Text style={styles.secondaryBtnText}>添加</Text>
+          </Pressable>
+        </View>
+      </View>
+
+      <View style={styles.card}>
+        <View style={[styles.row, { justifyContent: "space-between" }]}>
+          <Text style={styles.label}>关联对话（{todo.anchors.length}）</Text>
+          <View style={styles.row}>
+            {focusedAgentId && !linkedAgentIds.has(focusedAgentId) ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={busy || readOnly}
+                style={styles.secondaryBtn}
+                onPress={() => void handleLinkAgent(focusedAgentId, focusedAgentTitle ?? undefined)}
+              >
+                <Text style={styles.secondaryBtnText}>关联当前对话</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy || readOnly}
+              style={styles.secondaryBtn}
+              onPress={() => setShowAgentPicker((prev) => !prev)}
+            >
+              <Text style={styles.secondaryBtnText}>{showAgentPicker ? "收起选择" : "选择会话"}</Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {todo.anchors.length === 0 ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: styles.fontSm }}>
+            纯手动任务，暂无关联会话。
+          </Text>
+        ) : (
+          todo.anchors.map((anchor) => {
+            const isMarking = markingAgentId === anchor.agentId;
+            const baselineText =
+              anchor.syncedSeq !== undefined
+                ? `基线 seq ${anchor.syncedSeq}`
+                : anchor.syncedEpoch
+                  ? "基线已建立（空会话）"
+                  : "未建立基线";
+            const dotColor = anchor.needsResync
+              ? theme.colors.statusWarning
+              : anchor.hasUnsyncedActivity
+                ? theme.colors.statusDanger
+                : null;
+            return (
+              <View
+                key={anchor.agentId}
+                style={{
+                  gap: 6,
+                  padding: 8,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: anchor.needsResync
+                    ? theme.colors.statusWarning
+                    : anchor.hasUnsyncedActivity
+                      ? theme.colors.statusDanger
+                      : theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                }}
+              >
+                <View
+                  style={[
+                    styles.row,
+                    {
+                      flexWrap: "wrap",
+                      justifyContent: "space-between",
+                      alignItems: layout.compact ? "flex-start" : "center",
+                    },
+                  ]}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={!canOpenAgent}
+                    onPress={() =>
+                      navigation?.openAgent({
+                        agentId: anchor.agentId,
+                        serverId: anchor.serverId ?? hostId,
+                      })
+                    }
+                    style={{ flex: 1, gap: 2 }}
+                  >
+                    <View style={styles.row}>
+                      {dotColor ? (
+                        <View
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: 3,
+                            backgroundColor: dotColor,
+                          }}
+                        />
+                      ) : null}
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flex: 1,
+                          color: canOpenAgent ? theme.colors.accent : theme.colors.foreground,
+                          fontSize: styles.fontSm,
+                          fontWeight: "500",
+                        }}
+                      >
+                        {anchor.chatTitle || anchor.agentId}
+                      </Text>
+                    </View>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, styles.fontSm - 1) }}>
+                      {baselineText} · {formatShortDate(anchor.linkedAt)}
+                      {anchor.note ? ` · ${anchor.note}` : ""}
+                    </Text>
+                  </Pressable>
+                  <View style={styles.row}>
+                    {onOpenAiSync && !anchor.needsResync ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={readOnly}
+                        style={[
+                          styles.secondaryBtn,
+                          {
+                            paddingHorizontal: 8,
+                            paddingVertical: 4,
+                            opacity: readOnly ? 0.5 : 1,
+                          },
+                        ]}
+                        onPress={() => onOpenAiSync(anchor.agentId, anchor.chatTitle ?? null)}
+                      >
+                        <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+                          AI 同步进度
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {anchor.needsResync || anchor.hasUnsyncedActivity ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={readOnly || isMarking}
+                        style={[
+                          styles.secondaryBtn,
+                          {
+                            paddingHorizontal: 8,
+                            paddingVertical: 4,
+                            opacity: readOnly || isMarking ? 0.5 : 1,
+                          },
+                        ]}
+                        onPress={() => void handleMarkAnchorRead(anchor)}
+                      >
+                        <Text style={styles.secondaryBtnText}>
+                          {isMarking ? "处理中..." : anchor.needsResync ? "确认基线" : "标记已阅"}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy || readOnly}
+                      style={[styles.dangerBtn, { paddingHorizontal: 8, paddingVertical: 4 }]}
+                      onPress={() => void handleUnlinkAgent(anchor.agentId)}
+                    >
+                      <Text style={styles.dangerText}>解绑</Text>
+                    </Pressable>
+                  </View>
+                </View>
+                {anchor.needsResync ? (
+                  <Text style={styles.warnText}>历史已回退/重置 · 需重校基线</Text>
+                ) : anchor.hasUnsyncedActivity ? (
+                  <Text style={{ color: theme.colors.statusDanger, fontSize: Math.max(10, styles.fontSm - 1) }}>
+                    有新对话进展待同步/已阅
+                  </Text>
+                ) : null}
+              </View>
+            );
+          })
+        )}
+
+        {showAgentPicker ? (
+          <View style={{ gap: 6 }}>
+            <Text style={styles.label}>当前工作区会话：</Text>
+            {workspaceAgentRefs.length === 0 ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: styles.fontSm }}>
+                当前工作区暂无可选会话。
+              </Text>
+            ) : (
+              workspaceAgentRefs.map((agentRef) => (
+                <AgentOptionRow
+                  key={agentRef.id}
+                  agentRef={agentRef}
+                  alreadyLinked={linkedAgentIds.has(agentRef.id)}
+                  disabled={busy || readOnly}
+                  theme={theme}
+                  onSelect={(id, agentTitle) => void handleLinkAgent(id, agentTitle)}
+                />
+              ))
+            )}
+          </View>
+        ) : null}
+      </View>
+
+      <View style={styles.card}>
+        <View style={[styles.row, { justifyContent: "space-between" }]}>
+          <Text style={styles.label}>危险操作</Text>
+          {!confirmDelete ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy || readOnly}
+              style={styles.dangerBtn}
+              onPress={() => setConfirmDelete(true)}
+            >
+              <Text style={styles.dangerText}>删除任务</Text>
+            </Pressable>
+          ) : (
+            <View style={styles.row}>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.secondaryBtn}
+                onPress={() => setConfirmDelete(false)}
+              >
+                <Text style={styles.secondaryBtnText}>取消</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={busy || readOnly}
+                style={[styles.dangerBtn, { backgroundColor: theme.colors.statusDanger }]}
+                onPress={() => void handleDelete()}
+              >
+                <Text style={{ color: theme.colors.accentForeground, fontSize: styles.fontSm, fontWeight: "600" }}>
+                  确认删除
+                </Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+        {confirmDelete && todo.lifecycle === "persisted" ? (
+          <Text style={styles.warnText}>
+            此任务已导出到项目；删除后会重新生成并更新（或清空）todolist.md 受控区块。
+          </Text>
+        ) : null}
+      </View>
+    </ScrollView>
+  );
+}
