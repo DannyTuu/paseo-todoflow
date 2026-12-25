@@ -1,3 +1,4 @@
+import type { PaseoApi } from "@getpaseo/client";
 import type { AiErrorCode } from "../shared/contracts";
 import {
   aiNewModelOutputSchema,
@@ -16,6 +17,8 @@ export interface LlmCallOptions {
   systemPrompt: string;
   userPrompt: string;
   fetchImpl?: typeof fetch;
+  paseo?: PaseoApi;
+  ephemeralCwd?: string;
 }
 
 export type LlmRawResult =
@@ -31,6 +34,7 @@ export type LlmRawResult =
       ok: false;
       code: Extract<
         AiErrorCode,
+        | "validation"
         | "invalid_url"
         | "redirect_blocked"
         | "timeout"
@@ -57,6 +61,7 @@ export type LlmStructuredResult<T> =
       ok: false;
       code: Extract<
         AiErrorCode,
+        | "validation"
         | "invalid_url"
         | "redirect_blocked"
         | "timeout"
@@ -81,6 +86,21 @@ export type TestLlmProfileResult =
       model: string;
       protocol: LlmProfile["protocol"];
       message: string;
+    }
+  | {
+      ok: false;
+      code: AiErrorCode;
+      latencyMs: number;
+      targetHost?: string;
+      message: string;
+    };
+
+export type ListLlmModelsResult =
+  | {
+      ok: true;
+      targetHost: string;
+      latencyMs: number;
+      models: Array<{ id: string; label?: string }>;
     }
   | {
       ok: false;
@@ -366,6 +386,202 @@ function extractOllamaContent(parsed: unknown):
   return { ok: true, text: content };
 }
 
+type PaseoProviderModelMeta = {
+  id: string;
+  isDefault?: boolean;
+  isSelectable?: boolean;
+  thinkingOptions?: Array<{ id: string }>;
+  defaultThinkingOptionId?: string | null;
+};
+
+function pickDefaultPaseoThinkingOptionId(target?: PaseoProviderModelMeta): string | undefined {
+  const opts = target?.thinkingOptions ?? [];
+  if (opts.length === 0) return undefined;
+  const isOff = (id: string) => {
+    const norm = id.trim().toLowerCase();
+    return norm === "off" || norm === "none";
+  };
+  const lowOpt = opts.find((o) => o.id.trim().toLowerCase() === "low");
+  if (lowOpt) return lowOpt.id;
+  const defId = target?.defaultThinkingOptionId?.trim();
+  if (defId && !isOff(defId)) return defId;
+  const firstNonOff = opts.find((o) => !isOff(o.id));
+  return firstNonOff?.id;
+}
+
+function isThinkingRequiredError(errorText: string): boolean {
+  return /reasoning_effort|不支持关闭思考|always[- ]?think|thinking.*required/i.test(errorText);
+}
+
+async function callPaseoProviderRaw(options: LlmCallOptions): Promise<LlmRawResult> {
+  const startedAt = Date.now();
+  const paseoProvider = options.profile.paseoProvider?.trim() ?? "";
+  if (!paseoProvider) {
+    return {
+      ok: false,
+      code: "invalid_url",
+      latencyMs: Date.now() - startedAt,
+      message: "Paseo 供应商标识 paseoProvider 不能为空。",
+    };
+  }
+  const targetUrl = `paseo://${paseoProvider}`;
+  const targetHost = paseoProvider;
+
+  if (!options.paseo?.agents?.create) {
+    return {
+      ok: false,
+      code: "network_error",
+      targetHost,
+      latencyMs: Date.now() - startedAt,
+      message: "当前宿主未提供 Paseo Agent 创建接口，无法使用 Paseo 供应商模式。",
+    };
+  }
+  if (!options.ephemeralCwd) {
+    return {
+      ok: false,
+      code: "network_error",
+      targetHost,
+      latencyMs: Date.now() - startedAt,
+      message: "缺少安全的空临时工作目录（ephemeralCwd），已拒绝启动后台摘要 Agent。",
+    };
+  }
+
+  const paseo = options.paseo;
+  const ephemeralCwd = options.ephemeralCwd;
+  const requestedModel = options.profile.model.trim();
+  const explicitThinking = options.profile.paseoThinkingOptionId?.trim() || undefined;
+  let models: readonly PaseoProviderModelMeta[] = [];
+  if ((!requestedModel || !explicitThinking) && typeof paseo.providers?.listModels === "function") {
+    try {
+      const res = await paseo.providers.listModels(paseoProvider);
+      models = Array.isArray(res?.models) ? res.models : [];
+    } catch {
+      models = [];
+    }
+  }
+  const matchedModel = requestedModel
+    ? models.find((m) => m.id === requestedModel)
+    : models.find((m) => m.isDefault === true && m.isSelectable !== false && m.id.trim().length > 0);
+  const effectiveModel = requestedModel || matchedModel?.id.trim() || "";
+  if (!effectiveModel) {
+    return {
+      ok: false,
+      code: "validation",
+      targetHost,
+      latencyMs: Date.now() - startedAt,
+      message: "无法确定该 Paseo 供应商的默认模型，请在模型方案中显式选择具体模型。",
+    };
+  }
+  const providerSpec = `${paseoProvider}/${effectiveModel}`;
+  const initialThinking = explicitThinking ?? pickDefaultPaseoThinkingOptionId(matchedModel);
+
+  const runOnce = async (thinkingOptionId?: string): Promise<LlmRawResult> => {
+    let agent: Awaited<ReturnType<PaseoApi["agents"]["create"]>> | null = null;
+    try {
+      agent = await paseo.agents.create({
+        config: {
+          provider: providerSpec,
+          ...(thinkingOptionId ? { thinkingOptionId } : {}),
+          systemPrompt: options.systemPrompt,
+          toolPolicy: {
+            preapproved: [],
+            unmatched: "deny",
+            denyMessage:
+              "Tools are disabled for TodoFlow summarization. Reply directly with the requested output.",
+          },
+        },
+        cwd: ephemeralCwd,
+        title: "TodoFlow AI",
+        prompt: options.userPrompt,
+        background: true,
+        autoArchive: true,
+        metadata: { "todoflow.ephemeral": true },
+      });
+
+      const finished = await agent.waitForFinish(options.profile.timeoutMs);
+      const latencyMs = Date.now() - startedAt;
+
+      if (finished.status === "idle") {
+        const text = typeof finished.lastMessage === "string" ? finished.lastMessage : "";
+        if (!text.trim()) {
+          return {
+            ok: false,
+            code: "network_error",
+            targetHost,
+            latencyMs,
+            message: "后台 Agent 未返回文本内容。",
+          };
+        }
+        return {
+          ok: true,
+          text,
+          targetUrl,
+          targetHost,
+          fallbackUsed: false,
+          latencyMs,
+        };
+      }
+
+      if (finished.status === "timeout") {
+        return {
+          ok: false,
+          code: "timeout",
+          targetHost,
+          latencyMs,
+          message: `模型请求超时（${options.profile.timeoutMs} ms）。请在模型方案中调大 timeoutMs，或缩短输入后重试。`,
+        };
+      }
+
+      if (finished.status === "permission") {
+        return {
+          ok: false,
+          code: "model_refusal",
+          targetHost,
+          latencyMs,
+          message: "后台 Agent 触发了工具权限请求并被安全拒绝，已中止本次摘要。",
+        };
+      }
+
+      const detail = sanitizeErrorText(finished.error ?? "", options.apiKey);
+      return {
+        ok: false,
+        code: "network_error",
+        targetHost,
+        latencyMs,
+        message: `后台 Agent 执行失败：${detail || "未知错误"}`,
+      };
+    } catch (error) {
+      const detail = sanitizeErrorText(
+        error instanceof Error ? error.message : String(error),
+        options.apiKey,
+      );
+      return {
+        ok: false,
+        code: "network_error",
+        targetHost,
+        latencyMs: Date.now() - startedAt,
+        message: `后台 Agent 调用异常：${detail || "未知错误"}`,
+      };
+    } finally {
+      if (agent) {
+        await agent.archive().catch(() => undefined);
+      }
+    }
+  };
+
+  const firstResult = await runOnce(initialThinking);
+  if (
+    !firstResult.ok &&
+    !explicitThinking &&
+    !initialThinking &&
+    firstResult.code === "network_error" &&
+    isThinkingRequiredError(firstResult.message)
+  ) {
+    return runOnce("low");
+  }
+  return firstResult;
+}
+
 export async function callLlmRaw(
   options: LlmCallOptions & {
     includeResponseFormat?: boolean;
@@ -373,6 +589,9 @@ export async function callLlmRaw(
     forceFormatJson?: boolean;
   },
 ): Promise<LlmRawResult> {
+  if (options.profile.protocol === "paseo_provider") {
+    return callPaseoProviderRaw(options);
+  }
   const startedAt = Date.now();
   const endpoint = buildEndpointUrl(options.profile);
   if (!endpoint.ok) {
@@ -658,6 +877,8 @@ export async function testLlmProfile(options: {
   profile: LlmProfile;
   apiKey?: string;
   fetchImpl?: typeof fetch;
+  paseo?: PaseoApi;
+  ephemeralCwd?: string;
 }): Promise<TestLlmProfileResult> {
   // Reasoning models may spend the first tokens on internal reasoning before returning OK.
   const probeTokens = Math.min(options.profile.maxOutputTokens, 512);
@@ -670,6 +891,8 @@ export async function testLlmProfile(options: {
     forceFormatJson: false,
     maxTokensOverride: probeTokens,
     fetchImpl: options.fetchImpl,
+    paseo: options.paseo,
+    ephemeralCwd: options.ephemeralCwd,
   });
   if (!raw.ok) {
     return {
@@ -691,4 +914,213 @@ export async function testLlmProfile(options: {
     protocol: options.profile.protocol,
     message: "连接测试成功",
   };
+}
+
+const MAX_LISTED_MODELS = 200;
+const LIST_MODELS_TIMEOUT_MS = 15_000;
+
+function buildModelsEndpointUrl(
+  protocol: "openai_compatible" | "anthropic" | "ollama",
+  baseUrl: string,
+): { ok: true; endpointUrl: string; targetHost: string } | { ok: false; message: string } {
+  const checked = inspectTargetUrl(baseUrl);
+  if (!checked.ok) return checked;
+  const base = checked.info.normalizedBaseUrl;
+  let endpointUrl: string;
+  if (protocol === "openai_compatible") {
+    endpointUrl = `${base}/models`;
+  } else if (protocol === "anthropic") {
+    const pathname = new URL(base).pathname.replace(/\/+$/, "");
+    endpointUrl = pathname.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+  } else {
+    endpointUrl = `${base}/api/tags`;
+  }
+  return {
+    ok: true,
+    endpointUrl,
+    targetHost: checked.info.host,
+  };
+}
+
+function parseListedModels(
+  protocol: "openai_compatible" | "anthropic" | "ollama",
+  parsed: unknown,
+): Array<{ id: string; label?: string }> {
+  const out: Array<{ id: string; label?: string }> = [];
+  const seen = new Set<string>();
+  const push = (idRaw: unknown, labelRaw?: unknown) => {
+    if (typeof idRaw !== "string") return;
+    const id = idRaw.trim();
+    if (!id || seen.has(id) || out.length >= MAX_LISTED_MODELS) return;
+    seen.add(id);
+    const label = typeof labelRaw === "string" && labelRaw.trim() && labelRaw.trim() !== id
+      ? labelRaw.trim()
+      : undefined;
+    out.push(label ? { id, label } : { id });
+  };
+
+  if (protocol === "ollama") {
+    const items =
+      parsed && typeof parsed === "object" && Array.isArray((parsed as { models?: unknown }).models)
+        ? ((parsed as { models: unknown[] }).models)
+        : [];
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as { name?: unknown; model?: unknown };
+      push(obj.name ?? obj.model);
+    }
+    return out;
+  }
+
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray((parsed as { data?: unknown }).data)
+      ? (parsed as { data: unknown[] }).data
+      : parsed && typeof parsed === "object" && Array.isArray((parsed as { models?: unknown }).models)
+        ? (parsed as { models: unknown[] }).models
+        : [];
+
+  for (const item of rawList) {
+    if (typeof item === "string") {
+      push(item);
+      continue;
+    }
+    if (!item || typeof item !== "object") continue;
+    const obj = item as { id?: unknown; name?: unknown; display_name?: unknown };
+    push(obj.id ?? obj.name, obj.display_name);
+  }
+  out.sort((a, b) => a.id.localeCompare(b.id));
+  return out;
+}
+
+export async function listLlmModels(options: {
+  protocol: "openai_compatible" | "anthropic" | "ollama";
+  baseUrl: string;
+  apiKey?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<ListLlmModelsResult> {
+  const startedAt = Date.now();
+  const endpoint = buildModelsEndpointUrl(options.protocol, options.baseUrl);
+  if (!endpoint.ok) {
+    return {
+      ok: false,
+      code: "invalid_url",
+      latencyMs: Date.now() - startedAt,
+      message: endpoint.message,
+    };
+  }
+
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? LIST_MODELS_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const headers: Record<string, string> = { accept: "application/json" };
+    const apiKey = options.apiKey?.trim();
+    if (options.protocol === "anthropic") {
+      headers["anthropic-version"] = "2023-06-01";
+      if (apiKey) headers["x-api-key"] = apiKey;
+    } else if (apiKey) {
+      headers.authorization = `Bearer ${apiKey}`;
+    }
+
+    const response = await fetchImpl(endpoint.endpointUrl, {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: controller.signal,
+    });
+
+    const bodyRead = await readResponseTextWithLimit(response, controller, MAX_LLM_RESPONSE_BYTES);
+    const latencyMs = Date.now() - startedAt;
+    if (!bodyRead.ok) {
+      return {
+        ok: false,
+        code: "response_too_large",
+        targetHost: endpoint.targetHost,
+        latencyMs,
+        message: `模型列表响应超过 ${MAX_LLM_RESPONSE_BYTES} 字节上限，已中止读取。`,
+      };
+    }
+
+    if (!response.ok) {
+      const snippet = sanitizeErrorText(bodyRead.text, apiKey);
+      return {
+        ok: false,
+        code: "http_error",
+        targetHost: endpoint.targetHost,
+        latencyMs,
+        message: `获取模型列表失败（HTTP ${response.status}）${snippet ? `：${snippet}` : ""}`,
+      };
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(bodyRead.text);
+    } catch {
+      return {
+        ok: false,
+        code: "network_error",
+        targetHost: endpoint.targetHost,
+        latencyMs,
+        message: "模型列表接口返回了非 JSON 响应。",
+      };
+    }
+
+    const parsedModels = parseListedModels(options.protocol, parsedJson);
+    const models = apiKey
+      ? parsedModels.flatMap((model) => {
+          if (model.id.includes(apiKey)) return [];
+          if (model.label && model.label.includes(apiKey)) {
+            return [{ id: model.id }];
+          }
+          return [model];
+        })
+      : parsedModels;
+    return {
+      ok: true,
+      targetHost: endpoint.targetHost,
+      latencyMs,
+      models,
+    };
+  } catch (error) {
+    const latencyMs = Date.now() - startedAt;
+    if (timedOut) {
+      return {
+        ok: false,
+        code: "timeout",
+        targetHost: endpoint.targetHost,
+        latencyMs,
+        message: `获取模型列表超时（${timeoutMs} ms）。`,
+      };
+    }
+    if (isRedirectFetchError(error)) {
+      return {
+        ok: false,
+        code: "redirect_blocked",
+        targetHost: endpoint.targetHost,
+        latencyMs,
+        message: "目标地址返回重定向，已拒绝跨源重定向。",
+      };
+    }
+    const msg = sanitizeErrorText(
+      error instanceof Error ? error.message : String(error),
+      options.apiKey,
+    );
+    return {
+      ok: false,
+      code: "network_error",
+      targetHost: endpoint.targetHost,
+      latencyMs,
+      message: `获取模型列表失败：${msg || "未知错误"}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -4,7 +4,6 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { StoreHealth, TodosWatchEvent } from "../shared/contracts";
 import {
-  MAX_OPEN_AI_STEPS,
   todoStoreFileSchema,
   type AiStepItem,
   type PlanStep,
@@ -1253,18 +1252,6 @@ export class TodoStore {
           ok: false,
           code: "validation",
           message: "Adding the selected steps exceeds the 100-step limit.",
-        };
-      }
-
-      const remainingOpenCount = todo.nextSteps.filter(
-        (step) => !seenRemoveIds.has(step.id) && !seenCompleteIds.has(step.id) && !step.done,
-      ).length;
-      const addedOpenCount = cleanedNewSteps.filter((item) => !item.done).length;
-      if (addedOpenCount > 0 && remainingOpenCount + addedOpenCount > MAX_OPEN_AI_STEPS) {
-        return {
-          ok: false,
-          code: "validation",
-          message: "待完成步骤最多保留 3 项，请先完成或移除已有待办后再新增。",
         };
       }
 

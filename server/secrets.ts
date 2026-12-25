@@ -11,7 +11,6 @@ import type { LlmProfile } from "../shared/schema";
 const SECRETS_FILENAME = "secrets.json";
 const DPAPI_TIMEOUT_MS = 15_000;
 const DPAPI_MAX_BUFFER_BYTES = 1024 * 1024;
-const ENV_REF_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
 const SECRET_REF_PREFIX = "secret:";
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -64,7 +63,7 @@ export type ResolveSecretResult =
   | {
       ok: true;
       apiKey?: string;
-      scheme: "env" | "secret" | "none";
+      scheme: "secret" | "none";
       secretToken: string;
       boundBaseUrl: string;
     }
@@ -204,7 +203,7 @@ export function inspectTargetUrl(rawUrl: string):
     return { ok: false, message: "模型地址仅支持 http:// 或 https:// 协议。" };
   }
   if (parsed.username || parsed.password) {
-    return { ok: false, message: "模型地址严禁内嵌用户名或密码，请使用密钥库或环境变量。" };
+    return { ok: false, message: "模型地址严禁内嵌用户名或密码，请使用安全密钥库。" };
   }
   if (parsed.search || parsed.hash) {
     return { ok: false, message: "模型地址 baseUrl 不得包含查询参数 (?) 或片段 (#)。" };
@@ -303,7 +302,6 @@ export class SecretsStore {
   readonly secretsPath: string;
   readonly platform: NodeJS.Platform;
   readonly backend: "dpapi" | "file_0600";
-  private readonly env: NodeJS.ProcessEnv;
   private readonly now: () => string;
   private readonly dpapiBridge: DpapiBridge;
 
@@ -323,7 +321,6 @@ export class SecretsStore {
     this.secretsPath = path.join(this.dataDir, SECRETS_FILENAME);
     this.platform = options.platform ?? process.platform;
     this.backend = this.platform === "win32" ? "dpapi" : "file_0600";
-    this.env = options.env ?? process.env;
     this.now = options.now ?? (() => new Date().toISOString());
     this.dpapiBridge = options.dpapiBridge ?? windowsDpapiBridge;
   }
@@ -545,7 +542,30 @@ export class SecretsStore {
     this.memoryCache.clear();
   }
 
-  async resolveKeyForProfile(profile: Pick<LlmProfile, "id" | "baseUrl" | "apiKeyRef">): Promise<ResolveSecretResult> {
+  async resolveKeyForProfile(
+    profile: Pick<LlmProfile, "id" | "baseUrl" | "apiKeyRef"> & {
+      protocol?: LlmProfile["protocol"];
+      paseoProvider?: string;
+    },
+  ): Promise<ResolveSecretResult> {
+    if (profile.protocol === "paseo_provider") {
+      const paseoProvider = profile.paseoProvider?.trim() ?? "";
+      if (!paseoProvider) {
+        return {
+          ok: false,
+          code: "validation",
+          message: "Paseo 供应商标识 paseoProvider 不能为空。",
+        };
+      }
+      const boundBaseUrl = `paseo://${paseoProvider}`;
+      return {
+        ok: true,
+        scheme: "none",
+        secretToken: `paseo:${paseoProvider}`,
+        boundBaseUrl,
+      };
+    }
+
     const urlCheck = inspectTargetUrl(profile.baseUrl);
     if (!urlCheck.ok) {
       return { ok: false, code: "invalid_url", message: urlCheck.message };
@@ -563,29 +583,10 @@ export class SecretsStore {
     }
 
     if (ref.startsWith("${")) {
-      const match = ENV_REF_RE.exec(ref);
-      if (!match) {
-        return {
-          ok: false,
-          code: "validation",
-          message: `无效的环境变量引用格式 "${ref}"，应为 \${ENV_VAR}。`,
-        };
-      }
-      const varName = match[1];
-      const value = this.env[varName]?.trim();
-      if (!value) {
-        return {
-          ok: false,
-          code: "secret_missing",
-          message: `环境变量 ${varName} 不存在或为空，请先设置后再试。`,
-        };
-      }
       return {
-        ok: true,
-        apiKey: value,
-        scheme: "env",
-        secretToken: sha256Hex(`env:${varName}\0${normalizedBaseUrl}\0${value}`),
-        boundBaseUrl: normalizedBaseUrl,
+        ok: false,
+        code: "validation",
+        message: "已不再支持环境变量密钥引用，请编辑模型方案并直接录入 API Key。",
       };
     }
 
@@ -699,12 +700,15 @@ export class SecretsStore {
     return {
       ok: false,
       code: "validation",
-      message: "apiKeyRef 格式不受支持：仅允许留空、${ENV_VAR} 或 secret:<profileId>，严禁在设置中直接填写明文密钥。",
+      message: "apiKeyRef 格式不受支持：仅允许留空或 secret:<profileId>，严禁在设置中直接填写明文密钥。",
     };
   }
 
   async getMaskStatuses(
-    profiles: readonly Pick<LlmProfile, "id" | "baseUrl" | "apiKeyRef">[],
+    profiles: readonly (Pick<LlmProfile, "id" | "baseUrl" | "apiKeyRef"> & {
+      protocol?: LlmProfile["protocol"];
+      paseoProvider?: string;
+    })[],
     options?: { includeOrphans?: boolean },
   ): Promise<
     | { ok: true; backend: "dpapi" | "file_0600"; statuses: Record<string, SecretMaskStatus> }
@@ -723,6 +727,18 @@ export class SecretsStore {
 
     const statuses: Record<string, SecretMaskStatus> = {};
     for (const profile of profiles) {
+      if (profile.protocol === "paseo_provider") {
+        const storedEntry = Object.hasOwn(file.entries, profile.id)
+          ? file.entries[profile.id]
+          : undefined;
+        statuses[profile.id] = {
+          configured: true,
+          hasStoredSecret: Boolean(storedEntry),
+          scheme: "none",
+        };
+        continue;
+      }
+
       const urlCheck = inspectTargetUrl(profile.baseUrl);
       const currentBaseUrl = urlCheck.ok ? urlCheck.info.normalizedBaseUrl : undefined;
       const ref = profile.apiKeyRef.trim();
@@ -732,34 +748,12 @@ export class SecretsStore {
       const hasStoredSecret = Boolean(storedEntry);
 
       if (ref.startsWith("${")) {
-        const match = ENV_REF_RE.exec(ref);
-        if (!match) {
-          statuses[profile.id] = {
-            configured: false,
-            hasStoredSecret,
-            scheme: "env",
-            error: `无效的环境变量引用格式 "${ref}"。`,
-          };
-          continue;
-        }
-        const varName = match[1];
-        const envVal = this.env[varName]?.trim();
-        statuses[profile.id] = envVal
-          ? {
-              configured: true,
-              hasStoredSecret,
-              masked: maskSecret(envVal),
-              scheme: "env",
-              envVarName: varName,
-              ...(currentBaseUrl ? { boundBaseUrl: currentBaseUrl, baseUrlMatches: true } : {}),
-            }
-          : {
-              configured: false,
-              hasStoredSecret,
-              scheme: "env",
-              envVarName: varName,
-              error: `环境变量 ${varName} 未设置或为空。`,
-            };
+        statuses[profile.id] = {
+          configured: false,
+          hasStoredSecret,
+          scheme: "none",
+          error: "已不再支持环境变量密钥引用，请编辑模型方案并直接录入 API Key。",
+        };
         continue;
       }
 

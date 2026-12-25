@@ -1,3 +1,5 @@
+import { defineTranslations, type useTranslation } from "@getpaseo/plugin/client";
+
 export function isChineseLocale(locale: string): boolean {
   return locale.trim().toLowerCase().startsWith("zh");
 }
@@ -53,8 +55,22 @@ const EXACT_SERVER_MESSAGES_EN: Readonly<Record<string, string>> = {
     "Linked chat requires baseline recalibration. Refusing to auto-align cursor.",
   "关联对话已进入需重校状态（历史回退或重置），已拒绝提交旧草稿，请先确认基线后再同步。":
     "Linked chat requires baseline recalibration (history changed or reset). Refusing stale draft; confirm the baseline before syncing.",
-  "待完成步骤最多保留 3 项，请先完成或移除已有待办后再新增。":
-    "At most 3 open steps are allowed. Complete or remove an existing open step before adding more.",
+  "Paseo 供应商模式无需配置 API Key。":
+    "Paseo provider mode does not require an API Key.",
+  "Paseo 供应商标识 paseoProvider 不能为空。":
+    "Paseo provider ID (paseoProvider) cannot be empty.",
+  "无法确定该 Paseo 供应商的默认模型，请在模型方案中显式选择具体模型。":
+    "Could not determine the default model for this Paseo provider. Select a specific model in the profile.",
+  "Paseo 供应商方案的协议、供应商或模型名已在预览后变更，请重新预览确认。":
+    "Paseo provider profile protocol, provider, or model changed after preview. Regenerate the preview to confirm.",
+  "当前宿主未提供 Paseo Agent 创建接口，无法使用 Paseo 供应商模式。":
+    "This host does not expose the Paseo agent creation API required for Paseo provider mode.",
+  "缺少安全的空临时工作目录（ephemeralCwd），已拒绝启动后台摘要 Agent。":
+    "Missing safe empty temporary working directory (ephemeralCwd). Refusing to launch background summarization agent.",
+  "后台 Agent 未返回文本内容。":
+    "Background agent returned no text content.",
+  "后台 Agent 触发了工具权限请求并被安全拒绝，已中止本次摘要。":
+    "Background agent requested a tool permission and was denied for safety. Summarization aborted.",
   "缺少最新的对话历史快照，已拒绝提交旧草稿。":
     "Missing latest conversation history snapshot. Refusing stale draft.",
   "无法确认超长首轮的完整结尾序号，拒绝跳过半轮，请暂不推进游标或先在卡片手动确认基线。":
@@ -63,8 +79,8 @@ const EXACT_SERVER_MESSAGES_EN: Readonly<Record<string, string>> = {
   // project-context.ts
   "项目身份未确认，已硬阻断 AI 外发。":
     "Project identity is unconfirmed. Outbound AI requests are blocked.",
-  "尚未配置模型方案，请先前往设置页添加 LLM Profile 并设为全局默认。":
-    "No model profile is configured yet. Add an LLM profile in Settings and set it as default.",
+  "尚未配置模型方案，请先前往设置页添加模型方案。":
+    "No model profile is configured yet. Add a model profile in Settings first.",
   "该 AI 草稿正在提交中，请勿重复提交。":
     "This AI draft is already being submitted. Do not submit it twice.",
   "草稿不存在或已过期，请重新生成。": "Draft not found or expired. Please regenerate.",
@@ -126,8 +142,10 @@ const EXACT_SERVER_MESSAGES_EN: Readonly<Record<string, string>> = {
   "模型地址 baseUrl 不能为空。": "baseUrl cannot be empty.",
   "模型地址 baseUrl 不是有效的 URL。": "baseUrl is not a valid URL.",
   "模型地址仅支持 http:// 或 https:// 协议。": "Only http:// and https:// URLs are supported.",
+  "模型地址严禁内嵌用户名或密码，请使用安全密钥库。":
+    "baseUrl must not include embedded credentials. Use the secure keychain instead.",
   "模型地址严禁内嵌用户名或密码，请使用密钥库或环境变量。":
-    "baseUrl must not include embedded credentials. Use the keychain or an environment variable.",
+    "baseUrl must not include embedded credentials. Use the secure keychain instead.",
   "模型地址 baseUrl 不得包含查询参数 (?) 或片段 (#)。":
     "baseUrl must not include query parameters (?) or hash fragments (#).",
   "Windows DPAPI 操作超时，未读取或写入明文。":
@@ -156,8 +174,11 @@ const EXACT_SERVER_MESSAGES_EN: Readonly<Record<string, string>> = {
     "Windows DPAPI decryption failed. Plaintext fallback is blocked.",
   "Windows 下拒绝读取非 DPAPI 保护的明文凭据条目，请重新录入密钥。":
     "Refusing to read an unencrypted key entry on Windows. Please re-enter the key.",
-  "apiKeyRef 格式不受支持：仅允许留空、${ENV_VAR} 或 secret:<profileId>，严禁在设置中直接填写明文密钥。":
-    "Unsupported apiKeyRef format: only empty, ${ENV_VAR}, or secret:<profileId> are allowed. Do not enter plaintext keys in Settings.",
+  "已不再支持环境变量密钥引用，请编辑模型方案并直接录入 API Key。":
+    "Environment variable API keys are no longer supported. Edit the profile to enter an API key directly.",
+  "apiKeyRef 格式不受支持：仅允许留空或 secret:<profileId>，严禁在设置中直接填写明文密钥。":
+    "Unsupported apiKeyRef format: only empty or secret:<profileId> is allowed. Do not enter plaintext keys in Settings.",
+  "模型列表接口返回了非 JSON 响应。": "Model list endpoint returned a non-JSON response.",
   "尚未在密钥库中录入 API Key。": "No API Key stored in the keychain yet.",
   "模型地址已变更，旧密钥已锁定，请重新录入或确认密钥。":
     "Model URL changed. The previous key is locked; re-enter or confirm the key.",
@@ -351,6 +372,16 @@ const REGEX_SERVER_MESSAGES_EN: readonly RegexRule[] = [
       `Model network request error: ${msg === "未知错误" ? "unknown error" : msg}`,
   },
   {
+    pattern: /^后台 Agent 执行失败：([\s\S]+)$/,
+    replace: (_, msg) =>
+      `Background agent failed: ${msg === "未知错误" ? "unknown error" : msg}`,
+  },
+  {
+    pattern: /^后台 Agent 调用异常：([\s\S]+)$/,
+    replace: (_, msg) =>
+      `Background agent error: ${msg === "未知错误" ? "unknown error" : msg}`,
+  },
+  {
     pattern: /^模型输出不符合严格 Schema（([^）]+)）：([\s\S]+)$/,
     replace: (_, field, msg) => `Model output failed strict schema validation (${field}): ${msg}`,
   },
@@ -380,20 +411,21 @@ const REGEX_SERVER_MESSAGES_EN: readonly RegexRule[] = [
     replace: (_, code) => `Failed to read secrets.json (${code}): unable to access local keychain.`,
   },
   {
-    pattern: /^无效的环境变量引用格式 "([^"]+)"，应为 \$\{ENV_VAR\}。$/,
-    replace: (_, ref) => `Invalid environment variable reference "${ref}". Expected \${ENV_VAR}.`,
+    pattern: /^获取模型列表失败（HTTP (\d+)）(?:：([\s\S]+))?$/,
+    replace: (_, status, detail) =>
+      detail ? `Failed to fetch model list (HTTP ${status}): ${detail}` : `Failed to fetch model list (HTTP ${status}).`,
   },
   {
-    pattern: /^无效的环境变量引用格式 "([^"]+)"。$/,
-    replace: (_, ref) => `Invalid environment variable reference "${ref}".`,
+    pattern: /^获取模型列表超时（(\d+) ms）。$/,
+    replace: (_, ms) => `Fetching model list timed out (${ms} ms).`,
   },
   {
-    pattern: /^环境变量 ([^ ]+) 不存在或为空，请先设置后再试。$/,
-    replace: (_, name) => `Environment variable ${name} is missing or empty. Set it and try again.`,
+    pattern: /^获取模型列表失败：([\s\S]+)$/,
+    replace: (_, detail) => `Failed to fetch model list: ${detail}`,
   },
   {
-    pattern: /^环境变量 ([^ ]+) 未设置或为空。$/,
-    replace: (_, name) => `Environment variable ${name} is not set or empty.`,
+    pattern: /^模型列表响应超过 (\d+) 字节上限，已中止读取。$/,
+    replace: (_, maxBytes) => `Model list response exceeded the ${maxBytes}-byte limit and was aborted.`,
   },
   {
     pattern: /^Profile "([^"]+)" 仅允许引用自身的密钥 secret:([^。]+)。$/,
@@ -428,4 +460,104 @@ export function translateServerMessage(message: string, locale: string): string 
     }
   }
   return message;
+}
+
+export interface RawNotice {
+  readonly kind: "raw";
+  readonly text: string;
+}
+
+export function rawNotice(text: string): RawNotice {
+  return { kind: "raw", text };
+}
+
+export function errNotice(err: unknown): RawNotice {
+  return { kind: "raw", text: err instanceof Error ? err.message : String(err) };
+}
+
+export type AiDrawerSuccessNotice =
+  | { readonly kind: "createdFromDraft"; readonly title: string }
+  | {
+      readonly kind: "appliedDiff";
+      readonly rev: number;
+      readonly cursorAdvanced: boolean;
+      readonly syncedSeq?: number;
+      readonly hasUnsyncedActivity: boolean;
+    };
+
+export type SyncCallbackNotice =
+  | RawNotice
+  | { readonly kind: "staleSyncError" }
+  | { readonly kind: "syncedOk"; readonly title: string; readonly hasUnsyncedActivity: boolean };
+
+/**
+ * Shared notices passed across mounted components (AiSyncDrawer -> TodoPanel,
+ * TodoPanel -> TodoCardEditor) so banners stay localized after locale switches.
+ * Multi-field notices concatenate separate labels/values to avoid i18next
+ * cross-placeholder substitution when user strings contain `{{...}}`.
+ */
+export const sharedNoticeMessages = defineTranslations({
+  resources: {
+    en: {
+      createdFromDraft: "Created task \"{{title}}\" from AI draft",
+      appliedDiffRevPrefix: "Applied AI sync changes (rev ",
+      appliedDiffCursorSep: ", ",
+      cursorAdvanced: "cursor moved to seq {{seq}}",
+      cursorLatest: "latest",
+      cursorUnchanged: "cursor unchanged",
+      appliedDiffSuffix: ")",
+      appliedDiffMoreSuffix: "; more chat activity pending)",
+      staleSyncError: "Settings or task changed. Refresh before syncing.",
+      syncedOk: "Synced \"{{title}}\"",
+      syncedOkMore: "Synced \"{{title}}\". More chat activity is waiting to sync.",
+    },
+    zh: {
+      createdFromDraft: "已从 AI 草稿创建任务「{{title}}」",
+      appliedDiffRevPrefix: "已应用 AI 同步更改（rev ",
+      appliedDiffCursorSep: "，",
+      cursorAdvanced: "游标推进至 seq {{seq}}",
+      cursorLatest: "最新",
+      cursorUnchanged: "游标未推进",
+      appliedDiffSuffix: "）",
+      appliedDiffMoreSuffix: "，仍有新对话待同步）",
+      staleSyncError: "设置或任务已更新，请刷新后再同步。",
+      syncedOk: "已同步「{{title}}」",
+      syncedOkMore: "已同步「{{title}}」，仍有新对话待同步。",
+    },
+  },
+});
+
+export type SharedNoticeT = ReturnType<
+  typeof useTranslation<typeof sharedNoticeMessages.resources.en>
+>["t"];
+
+export function resolveAiDrawerSuccessNotice(
+  notice: AiDrawerSuccessNotice,
+  t: SharedNoticeT,
+): string {
+  if (notice.kind === "createdFromDraft") {
+    return t("createdFromDraft", { title: notice.title });
+  }
+  const cursor = notice.cursorAdvanced
+    ? t("cursorAdvanced", { seq: notice.syncedSeq ?? t("cursorLatest") })
+    : t("cursorUnchanged");
+  return `${t("appliedDiffRevPrefix")}${notice.rev}${t("appliedDiffCursorSep")}${cursor}${
+    notice.hasUnsyncedActivity ? t("appliedDiffMoreSuffix") : t("appliedDiffSuffix")
+  }`;
+}
+
+export function resolveSyncCallbackNotice(
+  notice: SyncCallbackNotice,
+  t: SharedNoticeT,
+  locale: string,
+): string {
+  if (notice.kind === "raw") {
+    return translateServerMessage(notice.text, locale);
+  }
+  if (notice.kind === "staleSyncError") {
+    return t("staleSyncError");
+  }
+  return notice.hasUnsyncedActivity
+    ? t("syncedOkMore", { title: notice.title })
+    : t("syncedOk", { title: notice.title });
 }

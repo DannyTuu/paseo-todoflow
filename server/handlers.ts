@@ -1,3 +1,5 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
@@ -6,6 +8,7 @@ import {
   aiDraftNewRpc,
   aiPreviewContextRpc,
   aiSyncDiffRpc,
+  llmListModelsRpc,
   llmTestProfileRpc,
   projectResolveRpc,
   secretsClearKeyRpc,
@@ -19,13 +22,9 @@ import {
   todosWatchSubscription,
   type TodosWatchEvent,
 } from "../shared/contracts";
-import {
-  trimAiNewStepsToOpenLimit,
-  type AiStepItem,
-  type ContextLevel,
-} from "../shared/schema";
+import type { AiStepItem, ContextLevel } from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
-import { callLlmNewTodo, callLlmSyncDiff, testLlmProfile } from "./llm-client";
+import { callLlmNewTodo, callLlmSyncDiff, listLlmModels, testLlmProfile } from "./llm-client";
 import {
   resolvePaseoDataDir,
   resolveProjectIdentity,
@@ -89,6 +88,11 @@ function isStepMultisetSubset(
 export function registerServer(server: PluginServerContext, options?: RegisterServerOptions) {
   let disposed = false;
   const dataDir = resolvePaseoDataDir();
+  const ephemeralCwd = path.join(dataDir, "ephemeral-cwd");
+  async function ensureEphemeralCwd(): Promise<string> {
+    await fs.mkdir(ephemeralCwd, { recursive: true });
+    return ephemeralCwd;
+  }
   const store = new TodoStore({ dataDir });
   const secretsStore = new SecretsStore({
     dataDir,
@@ -984,6 +988,13 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         message: `模型方案 "${input.profileId}" 尚未保存，请先保存该 Profile 后再录入密钥。`,
       };
     }
+    if (profile.protocol === "paseo_provider") {
+      return {
+        ok: false as const,
+        code: "validation" as const,
+        message: "Paseo 供应商模式无需配置 API Key。",
+      };
+    }
     const expectedUrlCheck = inspectTargetUrl(input.expectedBaseUrl);
     const currentUrlCheck = inspectTargetUrl(profile.baseUrl);
     if (
@@ -1039,10 +1050,56 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
     const profiles = filterSet
       ? currentSettings.values.llmProfiles.filter((item) => filterSet.has(item.id))
       : currentSettings.values.llmProfiles;
-    return secretsStore.getMaskStatuses(profiles, { includeOrphans: !filterSet });
+    const maskResult = await secretsStore.getMaskStatuses(profiles, { includeOrphans: !filterSet });
+    if (!maskResult.ok) return maskResult;
+    return {
+      ...maskResult,
+      settingsRevision: currentSettings.revision,
+    };
   });
 
-  server.handle(llmTestProfileRpc, async (input) => {
+  server.handle(llmListModelsRpc, async (input) => {
+    await initPromise;
+    const urlCheck = inspectTargetUrl(input.baseUrl);
+    if (!urlCheck.ok) {
+      return {
+        ok: false as const,
+        code: "invalid_url" as const,
+        message: urlCheck.message,
+      };
+    }
+
+    let apiKey = input.apiKey?.trim() || undefined;
+    if (!apiKey && input.profileId?.trim()) {
+      const currentSettings = await getFreshSettings();
+      if (currentSettings?.status === "ready") {
+        const existing = currentSettings.values.llmProfiles.find(
+          (item) => item.id === input.profileId?.trim(),
+        );
+        if (existing && existing.protocol !== "paseo_provider") {
+          const existingUrl = inspectTargetUrl(existing.baseUrl);
+          if (
+            existingUrl.ok &&
+            existingUrl.info.normalizedBaseUrl === urlCheck.info.normalizedBaseUrl
+          ) {
+            const secret = await secretsStore.resolveKeyForProfile(existing);
+            if (secret.ok) {
+              apiKey = secret.apiKey;
+            }
+          }
+        }
+      }
+    }
+
+    return listLlmModels({
+      protocol: input.protocol,
+      baseUrl: input.baseUrl,
+      apiKey,
+      fetchImpl: options?.fetchImpl,
+    });
+  });
+
+  server.handle(llmTestProfileRpc, async (input, { paseo }) => {
     await initPromise;
     const currentSettings = await getFreshSettings();
     if (!currentSettings || currentSettings.status !== "ready") {
@@ -1068,10 +1125,15 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         message: secret.message,
       };
     }
+    const paseoExtras =
+      profile.protocol === "paseo_provider"
+        ? { paseo, ephemeralCwd: await ensureEphemeralCwd() }
+        : {};
     return testLlmProfile({
       profile,
       apiKey: secret.apiKey,
       fetchImpl: options?.fetchImpl,
+      ...paseoExtras,
     });
   });
 
@@ -1438,6 +1500,12 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         model: routed.profile.model,
         apiKeyRef: routed.profile.apiKeyRef,
         baseUrl: routed.profile.baseUrl,
+        ...(routed.profile.paseoProvider !== undefined
+          ? { paseoProvider: routed.profile.paseoProvider }
+          : {}),
+        ...(routed.profile.paseoThinkingOptionId?.trim()
+          ? { paseoThinkingOptionId: routed.profile.paseoThinkingOptionId.trim() }
+          : {}),
         ...(routed.profile.temperature !== undefined
           ? { temperature: routed.profile.temperature }
           : {}),
@@ -1546,12 +1614,17 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
       return { ok: false as const, code: validated.code, message: validated.message };
     }
 
+    const paseoExtras =
+      validated.profile.protocol === "paseo_provider"
+        ? { paseo, ephemeralCwd: await ensureEphemeralCwd() }
+        : {};
     const llmResult = await callLlmNewTodo({
       profile: validated.profile,
       apiKey: validated.apiKey,
       systemPrompt: validated.preview.systemPrompt,
       userPrompt: validated.preview.userPrompt,
       fetchImpl: options?.fetchImpl,
+      ...paseoExtras,
     });
     if (!llmResult.ok) {
       return { ok: false as const, code: llmResult.code, message: llmResult.message };
@@ -1621,12 +1694,17 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
 
     const currentTodo = validated.currentTodo!;
 
+    const paseoExtras =
+      validated.profile.protocol === "paseo_provider"
+        ? { paseo, ephemeralCwd: await ensureEphemeralCwd() }
+        : {};
     const llmResult = await callLlmSyncDiff({
       profile: validated.profile,
       apiKey: validated.apiKey,
       systemPrompt: validated.preview.systemPrompt,
       userPrompt: validated.preview.userPrompt,
       fetchImpl: options?.fetchImpl,
+      ...paseoExtras,
     });
     if (!llmResult.ok) {
       return { ok: false as const, code: llmResult.code, message: llmResult.message };
@@ -2003,13 +2081,6 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
         return;
       }
 
-      const trimmedNewSteps = trimAiNewStepsToOpenLimit(
-        diff.currentTodo.nextSteps,
-        diff.diff.completeStepIds,
-        diff.diff.removeStepIds,
-        diff.diff.newSteps,
-      );
-
       const applied = await executeApplyDiff(
         {
           draftId: diff.draftId,
@@ -2022,7 +2093,7 @@ export function registerServer(server: PluginServerContext, options?: RegisterSe
           acceptProgressNote: true,
           acceptCompleteStepIds: diff.diff.completeStepIds,
           acceptRemoveStepIds: diff.diff.removeStepIds,
-          acceptNewSteps: trimmedNewSteps,
+          acceptNewSteps: diff.diff.newSteps,
           skipOversizedTurn: false,
           deferCursorAdvance: false,
         },

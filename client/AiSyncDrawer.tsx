@@ -25,7 +25,13 @@ import {
 } from "../shared/contracts";
 import type { ContextLevel, PlanStep, ProjectTodo } from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
-import { translateServerMessage } from "./i18n";
+import {
+  errNotice,
+  rawNotice,
+  translateServerMessage,
+  type AiDrawerSuccessNotice,
+  type RawNotice,
+} from "./i18n";
 import { makeStepId } from "./watch-store";
 
 const aiDrawerMessages = defineTranslations({
@@ -34,12 +40,6 @@ const aiDrawerMessages = defineTranslations({
       settingsInvalid: "Settings are invalid ({{error}}). Outbound AI requests are blocked.",
       settingsLoadFailed: "Failed to load settings. Outbound AI requests are blocked.",
       titleRequired: "Task title cannot be empty.",
-      createdFromDraft: "Created task \"{{title}}\" from AI draft",
-      cursorAdvanced: "cursor moved to seq {{seq}}",
-      cursorLatest: "latest",
-      cursorUnchanged: "cursor unchanged",
-      appliedDiff: "Applied AI sync changes (rev {{rev}}, {{cursor}})",
-      appliedDiffMore: "Applied AI sync changes (rev {{rev}}, {{cursor}}; more chat activity pending)",
       headerNew: "Draft task with AI",
       headerSync: "AI incremental sync",
       back: "Back",
@@ -64,10 +64,17 @@ const aiDrawerMessages = defineTranslations({
       confirmBeforeSend: "Confirm before sending",
       localTarget: "Local / private host",
       cloudTarget: "External / cloud host",
+      paseoTarget: "Paseo background agent",
+      protoPaseoProvider: "Paseo provider (background agent)",
+      defaultModel: "Default model",
       targetHost: "Target host: {{host}}",
       fullUrl: "Full URL: {{url}}",
-      profileMeta: "Profile: {{profile}} · Protocol: {{protocol}} · Model: {{model}}",
-      contextMeta: "Context level: {{level}} · Turns: {{turns}} · Chars: {{chars}}",
+      profileLabel: "Profile: ",
+      protocolLabel: "Provider: ",
+      modelMetaLabel: "Model: ",
+      contextLevelMetaLabel: "Context level: ",
+      turnsMetaLabel: "Turns: ",
+      charsMetaLabel: "Chars: ",
       levelL2Short: "L2 (light project context)",
       levelL1Short: "L1 (chat only)",
       l2NoModules: "L2 modules: no extra safe project summary available",
@@ -86,8 +93,8 @@ const aiDrawerMessages = defineTranslations({
       confirmSend: "Confirm & generate",
       retryPreview: "Retry preview",
       reviewNewDraft: "Review AI task draft",
-      sourceMeta: "Source: {{host}} · {{model}}",
-      sourceSyncMeta: "Source: {{host}} · {{model}} · base rev {{rev}}",
+      sourceLabel: "Source: ",
+      baseRevLabel: "base rev ",
       draftRemainingWarn: "{{count}} remaining turns will be processed on the next sync.",
       labelTitle: "Title",
       labelProgressNote: "Progress note",
@@ -122,12 +129,6 @@ const aiDrawerMessages = defineTranslations({
       settingsInvalid: "配置处于无效状态（{{error}}），已硬阻断 AI 外发。",
       settingsLoadFailed: "配置加载失败，已硬阻断 AI 外发。",
       titleRequired: "任务标题不能为空。",
-      createdFromDraft: "已从 AI 草稿创建任务「{{title}}」",
-      cursorAdvanced: "游标推进至 seq {{seq}}",
-      cursorLatest: "最新",
-      cursorUnchanged: "游标未推进",
-      appliedDiff: "已应用 AI 同步更改（rev {{rev}}，{{cursor}}）",
-      appliedDiffMore: "已应用 AI 同步更改（rev {{rev}}，{{cursor}}，仍有新对话待同步）",
       headerNew: "AI 提炼新任务",
       headerSync: "AI 增量同步进度",
       back: "返回",
@@ -152,10 +153,17 @@ const aiDrawerMessages = defineTranslations({
       confirmBeforeSend: "发送前确认",
       localTarget: "本地/内网目标",
       cloudTarget: "外部/云端目标",
+      paseoTarget: "Paseo 后台 Agent",
+      protoPaseoProvider: "Paseo 供应商（后台 Agent）",
+      defaultModel: "默认模型",
       targetHost: "目标主机：{{host}}",
       fullUrl: "完整地址：{{url}}",
-      profileMeta: "方案：{{profile}} · 协议：{{protocol}} · 模型：{{model}}",
-      contextMeta: "上下文等级：{{level}} · 采集轮数：{{turns}} · 总字符：{{chars}}",
+      profileLabel: "方案：",
+      protocolLabel: "供应商：",
+      modelMetaLabel: "模型：",
+      contextLevelMetaLabel: "上下文等级：",
+      turnsMetaLabel: "采集轮数：",
+      charsMetaLabel: "总字符：",
       levelL2Short: "L2（轻量项目感知）",
       levelL1Short: "L1（仅对话）",
       l2NoModules: "L2 模块：当前无额外安全项目摘要",
@@ -174,8 +182,8 @@ const aiDrawerMessages = defineTranslations({
       confirmSend: "确认并生成建议",
       retryPreview: "重试生成预览",
       reviewNewDraft: "审核 AI 新任务草稿",
-      sourceMeta: "来源：{{host}} · {{model}}",
-      sourceSyncMeta: "来源：{{host}} · {{model}} · 基准 rev {{rev}}",
+      sourceLabel: "来源：",
+      baseRevLabel: "基准 rev ",
       draftRemainingWarn: "剩余 {{count}} 轮对话将在下次同步时继续消费。",
       labelTitle: "标题",
       labelProgressNote: "进度快照",
@@ -263,7 +271,7 @@ export interface AiSyncDrawerProps {
   theme: PluginWorkspacePanelProps["theme"];
   layout: PluginWorkspacePanelProps["layout"];
   onClose: () => void;
-  onSuccess: (message: string) => void;
+  onSuccess: (notice: AiDrawerSuccessNotice) => void;
 }
 
 export function AiSyncDrawer({
@@ -310,7 +318,13 @@ export function AiSyncDrawer({
 
   const [sending, setSending] = useState(false);
   const [applying, setApplying] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<
+    | RawNotice
+    | { readonly kind: "settingsInvalid"; readonly error: string }
+    | { readonly kind: "settingsLoadFailed" }
+    | { readonly kind: "titleRequired" }
+    | null
+  >(null);
 
   const [newDraft, setNewDraft] = useState<ReadyNewDraft | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
@@ -541,13 +555,13 @@ export function AiSyncDrawer({
         });
         if (reqSeq !== previewReqSeqRef.current) return;
         if (!res.ok) {
-          setErrorMsg(res.message);
+          setErrorMsg(rawNotice(res.message));
           return;
         }
         setPreview(res);
       } catch (err) {
         if (reqSeq !== previewReqSeqRef.current) return;
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setErrorMsg(errNotice(err));
       } finally {
         if (reqSeq === previewReqSeqRef.current) {
           setPreviewBusy(false);
@@ -556,6 +570,8 @@ export function AiSyncDrawer({
     },
     [readOnly, mode, todo, previewContext, projectKey, workspaceId, historyScope],
   );
+
+  const invalidSettingsError = settings.status === "invalid" ? settings.error : null;
 
   // Automatically fetch immutable preview (zero LLM call) whenever agent/profile/level changes in step 1.
   useEffect(() => {
@@ -572,9 +588,9 @@ export function AiSyncDrawer({
       setPreview(null);
       setPreviewBusy(false);
       setErrorMsg(
-        settings.status === "invalid"
-          ? t("settingsInvalid", { error: translateServerMessage(settings.error, locale) })
-          : t("settingsLoadFailed"),
+        invalidSettingsError !== null
+          ? { kind: "settingsInvalid", error: invalidSettingsError }
+          : { kind: "settingsLoadFailed" },
       );
       return;
     }
@@ -584,11 +600,10 @@ export function AiSyncDrawer({
     selectedProfileId,
     explicitContextLevel,
     settings.status,
+    invalidSettingsError,
     newDraft,
     syncResult,
     loadPreview,
-    t,
-    locale,
   ]);
 
   // T11: invalidate stale preview immediately if client settings changed or hit save conflict/error.
@@ -618,7 +633,7 @@ export function AiSyncDrawer({
       if (mode === "new") {
         const res = await draftNew({ previewId: preview.previewId });
         if (!res.ok) {
-          setErrorMsg(res.message);
+          setErrorMsg(rawNotice(res.message));
           setPreview(null);
           return;
         }
@@ -632,7 +647,7 @@ export function AiSyncDrawer({
       } else {
         const res = await syncDiff({ previewId: preview.previewId });
         if (!res.ok) {
-          setErrorMsg(res.message);
+          setErrorMsg(rawNotice(res.message));
           setPreview(null);
           return;
         }
@@ -645,7 +660,7 @@ export function AiSyncDrawer({
         setPreview(null);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errNotice(err));
     } finally {
       setSending(false);
     }
@@ -655,7 +670,7 @@ export function AiSyncDrawer({
     if (!newDraft) return;
     const trimmedTitle = draftTitle.trim();
     if (!trimmedTitle) {
-      setErrorMsg(t("titleRequired"));
+      setErrorMsg({ kind: "titleRequired" });
       return;
     }
     const now = new Date().toISOString();
@@ -693,13 +708,13 @@ export function AiSyncDrawer({
         deferCursorAdvance,
       });
       if (!res.ok) {
-        setErrorMsg(res.message);
+        setErrorMsg(rawNotice(res.message));
         return;
       }
-      onSuccess(t("createdFromDraft", { title: res.todo.title }));
+      onSuccess({ kind: "createdFromDraft", title: res.todo.title });
       onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errNotice(err));
     } finally {
       setApplying(false);
     }
@@ -729,20 +744,19 @@ export function AiSyncDrawer({
         deferCursorAdvance,
       });
       if (!res.ok) {
-        setErrorMsg(res.message);
+        setErrorMsg(rawNotice(res.message));
         return;
       }
-      const cursorNote = res.cursorAdvanced
-        ? t("cursorAdvanced", { seq: res.syncedSeq ?? t("cursorLatest") })
-        : t("cursorUnchanged");
-      onSuccess(
-        res.hasUnsyncedActivity
-          ? t("appliedDiffMore", { rev: res.todo.revision, cursor: cursorNote })
-          : t("appliedDiff", { rev: res.todo.revision, cursor: cursorNote }),
-      );
+      onSuccess({
+        kind: "appliedDiff",
+        rev: res.todo.revision,
+        cursorAdvanced: res.cursorAdvanced,
+        syncedSeq: res.syncedSeq,
+        hasUnsyncedActivity: res.hasUnsyncedActivity,
+      });
       onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errNotice(err));
     } finally {
       setApplying(false);
     }
@@ -802,7 +816,13 @@ export function AiSyncDrawer({
 
         {errorMsg ? (
           <View style={styles.errorBox}>
-            <Text style={styles.errorText}>{translateServerMessage(errorMsg, locale)}</Text>
+            <Text style={styles.errorText}>
+              {errorMsg.kind === "raw"
+                ? translateServerMessage(errorMsg.text, locale)
+                : errorMsg.kind === "settingsInvalid"
+                  ? t("settingsInvalid", { error: translateServerMessage(errorMsg.error, locale) })
+                  : t(errorMsg.kind)}
+            </Text>
           </View>
         ) : null}
 
@@ -973,7 +993,11 @@ export function AiSyncDrawer({
                         fontWeight: "600",
                       }}
                     >
-                      {preview.isLoopbackOrPrivateHost ? t("localTarget") : t("cloudTarget")}
+                      {preview.protocol === "paseo_provider"
+                        ? t("paseoTarget")
+                        : preview.isLoopbackOrPrivateHost
+                          ? t("localTarget")
+                          : t("cloudTarget")}
                     </Text>
                   </View>
                 </View>
@@ -981,18 +1005,26 @@ export function AiSyncDrawer({
                 <Text style={styles.bodyText}>{t("targetHost", { host: preview.resolvedTargetHost })}</Text>
                 <Text style={styles.metaText}>{t("fullUrl", { url: preview.resolvedTargetUrl })}</Text>
                 <Text style={styles.metaText}>
-                  {t("profileMeta", {
-                    profile: preview.profileName,
-                    protocol: preview.protocol,
-                    model: preview.model,
-                  })}
+                  {t("profileLabel")}
+                  {preview.profileName}
+                  {" · "}
+                  {t("protocolLabel")}
+                  {preview.protocol === "paseo_provider"
+                    ? t("protoPaseoProvider")
+                    : preview.protocol}
+                  {" · "}
+                  {t("modelMetaLabel")}
+                  {preview.model.trim() || t("defaultModel")}
                 </Text>
                 <Text style={styles.metaText}>
-                  {t("contextMeta", {
-                    level: preview.contextLevel === "L2" ? t("levelL2Short") : t("levelL1Short"),
-                    turns: preview.turnCount,
-                    chars: preview.totalChars,
-                  })}
+                  {t("contextLevelMetaLabel")}
+                  {preview.contextLevel === "L2" ? t("levelL2Short") : t("levelL1Short")}
+                  {" · "}
+                  {t("turnsMetaLabel")}
+                  {preview.turnCount}
+                  {" · "}
+                  {t("charsMetaLabel")}
+                  {preview.totalChars}
                   {preview.capturedFromSeq !== undefined && preview.capturedUpToSeq !== undefined
                     ? ` · seq ${preview.capturedFromSeq}-${preview.capturedUpToSeq}`
                     : ""}
@@ -1157,7 +1189,10 @@ export function AiSyncDrawer({
           <View style={styles.card}>
             <Text style={[styles.bodyText, { fontWeight: "600" }]}>{t("reviewNewDraft")}</Text>
             <Text style={styles.metaText}>
-              {t("sourceMeta", { host: newDraft.targetHost, model: newDraft.model })}
+              {t("sourceLabel")}
+              {newDraft.targetHost}
+              {" · "}
+              {newDraft.model.trim() || t("defaultModel")}
               {newDraft.capturedFromSeq !== undefined && newDraft.capturedUpToSeq !== undefined
                 ? ` · seq ${newDraft.capturedFromSeq}-${newDraft.capturedUpToSeq}`
                 : ""}
@@ -1290,11 +1325,13 @@ export function AiSyncDrawer({
             <Text style={[styles.bodyText, { fontWeight: "600" }]}>{t("reviewDiffTitle")}</Text>
             <Text style={styles.metaText}>{t("reviewDiffHint")}</Text>
             <Text style={styles.metaText}>
-              {t("sourceSyncMeta", {
-                host: syncResult.targetHost,
-                model: syncResult.model,
-                rev: syncResult.baseRevision,
-              })}
+              {t("sourceLabel")}
+              {syncResult.targetHost}
+              {" · "}
+              {syncResult.model.trim() || t("defaultModel")}
+              {" · "}
+              {t("baseRevLabel")}
+              {syncResult.baseRevision}
               {syncResult.capturedFromSeq !== undefined && syncResult.capturedUpToSeq !== undefined
                 ? ` · seq ${syncResult.capturedFromSeq}-${syncResult.capturedUpToSeq}`
                 : ""}

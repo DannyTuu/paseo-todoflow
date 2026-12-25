@@ -74,6 +74,8 @@ export interface PreviewSnapshot {
     model: string;
     apiKeyRef: string;
     baseUrl: string;
+    paseoProvider?: string;
+    paseoThinkingOptionId?: string;
     temperature?: number;
     maxOutputTokens: number;
     timeoutMs: number;
@@ -199,20 +201,35 @@ export function resolveLlmProfileForProject(options: {
         message: `所选模型方案 "${overrideId}" 不存在，已阻断 AI 外发。`,
       };
     }
-  } else if (values.defaultProfileId) {
-    selectedProfile = profiles.find((p) => p.id === values.defaultProfileId);
-    if (!selectedProfile) {
-      return {
-        ok: false,
-        code: "profile_missing",
-        message: `全局默认模型方案 "${values.defaultProfileId}" 不存在，请先在设置页修正默认方案。`,
-      };
-    }
-  } else {
+  } else if (profiles.length === 0) {
     return {
       ok: false,
       code: "profile_missing",
-      message: "尚未配置模型方案，请先前往设置页添加 LLM Profile 并设为全局默认。",
+      message: "尚未配置模型方案，请先前往设置页添加模型方案。",
+    };
+  } else {
+    selectedProfile =
+      (values.defaultProfileId
+        ? profiles.find((p) => p.id === values.defaultProfileId)
+        : undefined) ?? profiles[0];
+  }
+
+  if (selectedProfile.protocol === "paseo_provider") {
+    const paseoProvider = selectedProfile.paseoProvider?.trim() ?? "";
+    if (!paseoProvider) {
+      return {
+        ok: false,
+        code: "invalid_url",
+        message: "Paseo 供应商标识 paseoProvider 不能为空。",
+      };
+    }
+    return {
+      ok: true,
+      profile: selectedProfile,
+      settingsRevision: settings.revision,
+      resolvedTargetUrl: `paseo://${paseoProvider}`,
+      resolvedTargetHost: paseoProvider,
+      isLoopbackOrPrivateHost: false,
     };
   }
 
@@ -1154,19 +1171,39 @@ export class ContextRegistry {
       };
     }
 
-    const urlCheck = inspectTargetUrl(profile.baseUrl);
-    if (
-      !urlCheck.ok ||
-      urlCheck.info.normalizedBaseUrl !== preview.resolvedTargetUrl ||
-      profile.protocol !== preview.protocol ||
-      profile.model !== preview.model ||
-      profile.apiKeyRef !== preview.profileSnapshot.apiKeyRef
-    ) {
-      return {
-        ok: false,
-        code: "profile_changed",
-        message: "模型方案的地址、协议、模型名或密钥引用已在预览后变更，请重新预览确认。",
-      };
+    if (profile.protocol === "paseo_provider") {
+      const paseoProvider = profile.paseoProvider?.trim() ?? "";
+      const thinkingOptionId = profile.paseoThinkingOptionId?.trim() || undefined;
+      const snapshotThinkingOptionId = preview.profileSnapshot.paseoThinkingOptionId?.trim() || undefined;
+      if (
+        !paseoProvider ||
+        `paseo://${paseoProvider}` !== preview.resolvedTargetUrl ||
+        paseoProvider !== preview.profileSnapshot.paseoProvider ||
+        thinkingOptionId !== snapshotThinkingOptionId ||
+        profile.protocol !== preview.protocol ||
+        profile.model !== preview.model
+      ) {
+        return {
+          ok: false,
+          code: "profile_changed",
+          message: "Paseo 供应商方案的协议、供应商或模型名已在预览后变更，请重新预览确认。",
+        };
+      }
+    } else {
+      const urlCheck = inspectTargetUrl(profile.baseUrl);
+      if (
+        !urlCheck.ok ||
+        urlCheck.info.normalizedBaseUrl !== preview.resolvedTargetUrl ||
+        profile.protocol !== preview.protocol ||
+        profile.model !== preview.model ||
+        profile.apiKeyRef !== preview.profileSnapshot.apiKeyRef
+      ) {
+        return {
+          ok: false,
+          code: "profile_changed",
+          message: "模型方案的地址、协议、模型名或密钥引用已在预览后变更，请重新预览确认。",
+        };
+      }
     }
 
     let currentTodo: ProjectTodo | undefined;

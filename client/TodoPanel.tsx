@@ -25,10 +25,20 @@ import {
   todosUpdateRpc,
   type ProjectResolveOutput,
 } from "../shared/contracts";
-import { trimAiNewStepsToOpenLimit, type ProjectTodo, type TodoAnchor } from "../shared/schema";
+import type { ProjectTodo, TodoAnchor } from "../shared/schema";
 import { pluginSettingsDefinition } from "../shared/settings";
 import { AiSyncDrawer } from "./AiSyncDrawer";
-import { translateServerMessage } from "./i18n";
+import {
+  errNotice,
+  rawNotice,
+  resolveAiDrawerSuccessNotice,
+  resolveSyncCallbackNotice,
+  sharedNoticeMessages,
+  translateServerMessage,
+  type AiDrawerSuccessNotice,
+  type RawNotice,
+  type SyncCallbackNotice,
+} from "./i18n";
 import { TodoCardEditor } from "./TodoCardEditor";
 import { formatShortDate, useTodosWatch } from "./watch-store";
 
@@ -56,6 +66,7 @@ const panelMessages = defineTranslations({
       sync: "AI sync",
       syncing: "Syncing",
       archived: "Archived",
+      currentChat: "Current chat",
       unread: "New chat activity",
       reset: "History changed · Reset baseline",
       read: "Mark read",
@@ -68,9 +79,6 @@ const panelMessages = defineTranslations({
       expandMoreAnchorsPending: "Show {{count}} more linked chats ({{pending}} pending)",
       baselineConfirmed: "Confirmed new baseline for \"{{chat}}\"",
       markedRead: "Marked \"{{chat}}\" as read",
-      staleSyncError: "Settings or task changed. Refresh before syncing.",
-      syncedOk: "Synced \"{{title}}\"",
-      syncedOkMore: "Synced \"{{title}}\". More chat activity is waiting to sync.",
       titleRequired: "Enter a task title.",
       createdOk: "Created task \"{{title}}\"",
       selectChatRequired: "Select a chat to link first.",
@@ -80,10 +88,10 @@ const panelMessages = defineTranslations({
       readOnlyBanner: "Storage is in read-only protection mode ({{status}})",
       backupFile: "Backup file: {{path}}",
       resolveError: "Failed to resolve project: {{error}}",
+      expandDoneSteps: "Show {{count}} earlier completed",
+      collapseDoneSteps: "Hide earlier completed",
       modalCreateTitle: "New task",
       modalMountTitle: "Link to existing task",
-      tabCreate: "New task",
-      tabMount: "Link existing",
       linkedChat: "Linked chat: ",
       manualOnly: "Manual only (no link)",
       switchToManual: "Switch to manual",
@@ -123,6 +131,7 @@ const panelMessages = defineTranslations({
       sync: "AI 同步",
       syncing: "同步中",
       archived: "已归档",
+      currentChat: "当前对话",
       unread: "有新对话进展",
       reset: "历史已回退/重置 · 需重校",
       read: "已阅",
@@ -135,9 +144,6 @@ const panelMessages = defineTranslations({
       expandMoreAnchorsPending: "展开其余 {{count}} 个关联会话（{{pending}} 个待处理）",
       baselineConfirmed: "已确认会话「{{chat}}」的新基线",
       markedRead: "已标记会话「{{chat}}」为已阅",
-      staleSyncError: "设置或任务已更新，请刷新后再同步。",
-      syncedOk: "已同步「{{title}}」",
-      syncedOkMore: "已同步「{{title}}」，仍有新对话待同步。",
       titleRequired: "请输入任务标题。",
       createdOk: "已创建任务「{{title}}」",
       selectChatRequired: "请先选择一个要关联的对话。",
@@ -147,10 +153,10 @@ const panelMessages = defineTranslations({
       readOnlyBanner: "存储处于只读保护态（{{status}}）",
       backupFile: "备份文件：{{path}}",
       resolveError: "项目解析失败：{{error}}",
+      expandDoneSteps: "展开更早的 {{count}} 项已完成",
+      collapseDoneSteps: "收起更早已完成项",
       modalCreateTitle: "新建任务",
       modalMountTitle: "挂载到已有任务",
-      tabCreate: "新建任务",
-      tabMount: "挂载已有",
       linkedChat: "关联对话：",
       manualOnly: "纯手动（不关联）",
       switchToManual: "改为纯手动",
@@ -268,6 +274,17 @@ function selectFocusedNativeAgentTitle(state: {
   return tab.title || null;
 }
 
+type PanelNotice =
+  | RawNotice
+  | { readonly kind: "drawerSuccess"; readonly notice: AiDrawerSuccessNotice }
+  | { readonly kind: "syncCallback"; readonly notice: SyncCallbackNotice }
+  | { readonly kind: "key"; readonly key: "titleRequired" | "selectChatRequired" }
+  | {
+      readonly kind: "titled";
+      readonly key: "baselineConfirmed" | "markedRead" | "createdOk" | "appendedOk" | "linkedOk";
+      readonly value: string;
+    };
+
 export interface TodoPanelProps extends PluginWorkspacePanelProps<TodoPanelParams> {
   onOpenSettings?: () => void;
 }
@@ -283,6 +300,7 @@ export function TodoPanel({
   onOpenSettings,
 }: TodoPanelProps) {
   const { t, locale } = useTranslation(panelMessages);
+  const { t: tShared } = useTranslation(sharedNoticeMessages);
   const workspaceDir = useWorkspace(workspaceId, (workspace) => workspace.directory);
   const workspaceName = useWorkspace(workspaceId, (workspace) => workspace.name);
 
@@ -320,15 +338,26 @@ export function TodoPanel({
     todoId?: string;
   } | null>(null);
   const [expandedAnchorIds, setExpandedAnchorIds] = useState<ReadonlySet<string>>(new Set());
+  const [expandedStepsIds, setExpandedStepsIds] = useState<ReadonlySet<string>>(new Set());
+  const [pinnedDoneByTodo, setPinnedDoneByTodo] = useState<
+    Record<string, { readonly ids: readonly string[]; readonly revision: number }>
+  >({});
+  const [stickyFocusedAgentId, setStickyFocusedAgentId] = useState<string | null>(null);
   const [expandedNoteId, setExpandedNoteId] = useState<string | null>(null);
+  const flatListRef = useRef<{ scrollToOffset?: (params: { offset: number; animated?: boolean }) => void } | null>(
+    null,
+  );
+  const prevSortAgentIdRef = useRef<string | null>(null);
 
   const [capture, setCapture] = useState<CaptureModalState>(CLOSED_CAPTURE_STATE);
   const [captureBusy, setCaptureBusy] = useState(false);
-  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [captureError, setCaptureError] = useState<PanelNotice | null>(null);
 
   const [markingAnchorKey, setMarkingAnchorKey] = useState<string | null>(null);
-  const [bannerError, setBannerError] = useState<string | null>(null);
-  const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+  const togglingTodoIdsRef = useRef<Set<string>>(new Set());
+  const [togglingTodoIds, setTogglingTodoIds] = useState<ReadonlySet<string>>(new Set());
+  const [bannerError, setBannerError] = useState<PanelNotice | null>(null);
+  const [bannerSuccess, setBannerSuccess] = useState<PanelNotice | null>(null);
 
   const lastHandledRevisionRef = useRef<number>(-1);
 
@@ -389,9 +418,57 @@ export function TodoPanel({
   const readOnly = health.status !== "ok";
   const allTodos = watch.event?.todos ?? [];
 
+  useEffect(() => {
+    setStickyFocusedAgentId(null);
+  }, [workspaceId]);
+
+  useEffect(() => {
+    if (focusedAgentId) {
+      setStickyFocusedAgentId(focusedAgentId);
+      return;
+    }
+    const isSelfPanel =
+      focusedPanelId === "todos" ||
+      Boolean(focusedPanelId && focusedPanelId.endsWith("/todos"));
+    if (!isSelfPanel) {
+      setStickyFocusedAgentId(null);
+    }
+  }, [focusedAgentId, focusedPanelId]);
+
+  const sortAgentId = focusedAgentId ?? stickyFocusedAgentId;
+
+  useEffect(() => {
+    setPinnedDoneByTodo({});
+  }, [sortAgentId]);
+
+  useEffect(() => {
+    setPinnedDoneByTodo((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, { readonly ids: readonly string[]; readonly revision: number }> = {};
+      for (const todoId of keys) {
+        const entry = prev[todoId];
+        const todo = allTodos.find((item) => item.id === todoId);
+        if (!todo || todo.revision > entry.revision) {
+          changed = true;
+          continue;
+        }
+        next[todoId] = entry;
+      }
+      return changed ? next : prev;
+    });
+  }, [allTodos]);
+
   const activeProjectKey = projectInfo?.projectKey ?? null;
 
   const scopedTodos = useMemo(() => {
+    const focusRank = (todo: ProjectTodo): number => {
+      if (!sortAgentId) return 2;
+      const matched = todo.anchors.find((anchor) => anchor.agentId === sortAgentId);
+      if (!matched) return 2;
+      return matched.archivedAt ? 1 : 0;
+    };
     return allTodos
       .filter((todo) => {
         if (scope === "project" && activeProjectKey && todo.projectKey !== activeProjectKey) {
@@ -399,8 +476,21 @@ export function TodoPanel({
         }
         return true;
       })
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  }, [allTodos, scope, activeProjectKey]);
+      .sort((a, b) => {
+        const rankDiff = focusRank(a) - focusRank(b);
+        if (rankDiff !== 0) return rankDiff;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+  }, [allTodos, scope, activeProjectKey, sortAgentId]);
+
+  useEffect(() => {
+    const prevAgent = prevSortAgentIdRef.current;
+    prevSortAgentIdRef.current = sortAgentId;
+    if (!sortAgentId || sortAgentId === prevAgent) return;
+    if (scopedTodos.some((todo) => todo.anchors.some((a) => a.agentId === sortAgentId))) {
+      flatListRef.current?.scrollToOffset?.({ offset: 0, animated: true });
+    }
+  }, [sortAgentId, scopedTodos]);
 
   const availableTags = useMemo(() => {
     const tagSet = new Set<string>();
@@ -652,17 +742,17 @@ export function TodoPanel({
         confirmBaselineReset: anchor.needsResync,
       });
       if (!result.ok) {
-        setBannerError(translateServerMessage(result.message, locale));
+        setBannerError(rawNotice(result.message));
         return;
       }
       const chat = anchor.chatTitle || anchor.agentId;
-      setBannerSuccess(
-        anchor.needsResync
-          ? t("baselineConfirmed", { chat })
-          : t("markedRead", { chat }),
-      );
+      setBannerSuccess({
+        kind: "titled",
+        key: anchor.needsResync ? "baselineConfirmed" : "markedRead",
+        value: chat,
+      });
     } catch (err) {
-      setBannerError(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
+      setBannerError(errNotice(err));
     } finally {
       setMarkingAnchorKey((prev) => (prev === key ? null : prev));
     }
@@ -672,7 +762,7 @@ export function TodoPanel({
     todo: ProjectTodo,
     agentId: string,
     agentTitle?: string | null,
-  ): Promise<{ ok: boolean; message: string; todo?: ProjectTodo } | void> {
+  ): Promise<{ ok: boolean; notice: SyncCallbackNotice; todo?: ProjectTodo } | void> {
     if (readOnly || syncInFlight.current) return;
     const openReview = () => setAiDrawer({ mode: "sync", agentId, agentTitle, todoId: todo.id });
     if (settings.status !== "ready" || !settings.values.oneClickSync || settings.saveError || settings.saving) {
@@ -692,14 +782,16 @@ export function TodoPanel({
       });
       if (!preview.ok) {
         if (preview.code === "no_new_turns") {
-          const msg = translateServerMessage(preview.message, locale);
-          setBannerSuccess(msg);
-          return { ok: true, message: msg };
+          const notice = rawNotice(preview.message);
+          setBannerSuccess(notice);
+          return { ok: true, notice };
         }
         throw new Error(preview.message);
       }
       if (preview.settingsRevision !== settings.revision || preview.baseRevision !== todo.revision) {
-        throw new Error(t("staleSyncError"));
+        const notice: SyncCallbackNotice = { kind: "staleSyncError" };
+        setBannerError({ kind: "syncCallback", notice });
+        return { ok: false, notice };
       }
       if (preview.oversizedFirstTurn) {
         openReview();
@@ -707,12 +799,6 @@ export function TodoPanel({
       }
       const draft = await syncDiff({ previewId: preview.previewId });
       if (!draft.ok) throw new Error(draft.message);
-      const trimmedNewSteps = trimAiNewStepsToOpenLimit(
-        draft.currentTodo.nextSteps,
-        draft.diff.completeStepIds,
-        draft.diff.removeStepIds,
-        draft.diff.newSteps,
-      );
       const result = await applyDiff({
         draftId: draft.draftId,
         todoId: todo.id,
@@ -724,20 +810,22 @@ export function TodoPanel({
         acceptProgressNote: true,
         acceptCompleteStepIds: draft.diff.completeStepIds,
         acceptRemoveStepIds: draft.diff.removeStepIds,
-        acceptNewSteps: trimmedNewSteps,
+        acceptNewSteps: draft.diff.newSteps,
         skipOversizedTurn: false,
         deferCursorAdvance: false,
       });
       if (!result.ok) throw new Error(result.message);
-      const message = result.hasUnsyncedActivity
-        ? t("syncedOkMore", { title: result.todo.title })
-        : t("syncedOk", { title: result.todo.title });
-      setBannerSuccess(message);
-      return { ok: true, message, todo: result.todo };
+      const notice: SyncCallbackNotice = {
+        kind: "syncedOk",
+        title: result.todo.title,
+        hasUnsyncedActivity: result.hasUnsyncedActivity,
+      };
+      setBannerSuccess({ kind: "syncCallback", notice });
+      return { ok: true, notice, todo: result.todo };
     } catch (err) {
-      const message = translateServerMessage(err instanceof Error ? err.message : String(err), locale);
-      setBannerError(message);
-      return { ok: false, message };
+      const notice = errNotice(err);
+      setBannerError(notice);
+      return { ok: false, notice };
     } finally {
       syncInFlight.current = false;
       setSyncingAnchorKey((prev) => (prev === anchorKey ? null : prev));
@@ -745,7 +833,48 @@ export function TodoPanel({
   }
 
   async function handleQuickToggleStep(todo: ProjectTodo, stepId: string) {
-    if (readOnly) return;
+    if (readOnly || togglingTodoIdsRef.current.has(todo.id)) return;
+    const targetStep = todo.nextSteps.find((step) => step.id === stepId);
+    if (!targetStep) return;
+    togglingTodoIdsRef.current.add(todo.id);
+    setTogglingTodoIds((prev) => {
+      const next = new Set(prev);
+      next.add(todo.id);
+      return next;
+    });
+    const markingDone = !targetStep.done;
+    const prevPinnedEntry = pinnedDoneByTodo[todo.id];
+    const nextRevision = todo.revision + 1;
+
+    setPinnedDoneByTodo((prev) => {
+      const current = prev[todo.id];
+      const baseIds = current && todo.revision <= current.revision ? current.ids : [];
+      const nextIds = markingDone
+        ? baseIds.includes(stepId)
+          ? baseIds
+          : [...baseIds, stepId]
+        : baseIds.filter((id) => id !== stepId);
+      if (nextIds.length === 0) {
+        if (!(todo.id in prev)) return prev;
+        const { [todo.id]: _removed, ...rest } = prev;
+        return rest;
+      }
+      return {
+        ...prev,
+        [todo.id]: { ids: nextIds, revision: nextRevision },
+      };
+    });
+
+    const restorePinned = () => {
+      setPinnedDoneByTodo((prev) => {
+        if (!prevPinnedEntry) {
+          const { [todo.id]: _removed, ...rest } = prev;
+          return rest;
+        }
+        return { ...prev, [todo.id]: prevPinnedEntry };
+      });
+    };
+
     const now = new Date().toISOString();
     const nextSteps = todo.nextSteps.map((step) =>
       step.id === stepId ? { ...step, done: !step.done, updatedAt: now } : step,
@@ -758,10 +887,29 @@ export function TodoPanel({
         nextSteps,
       });
       if (!result.ok) {
-        setBannerError(translateServerMessage(result.message, locale));
+        restorePinned();
+        setBannerError(rawNotice(result.message));
+        return;
       }
+      setPinnedDoneByTodo((prev) => {
+        const entry = prev[todo.id];
+        if (!entry) return prev;
+        return {
+          ...prev,
+          [todo.id]: { ids: entry.ids, revision: result.todo.revision },
+        };
+      });
     } catch (err) {
-      setBannerError(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
+      restorePinned();
+      setBannerError(errNotice(err));
+    } finally {
+      togglingTodoIdsRef.current.delete(todo.id);
+      setTogglingTodoIds((prev) => {
+        if (!prev.has(todo.id)) return prev;
+        const next = new Set(prev);
+        next.delete(todo.id);
+        return next;
+      });
     }
   }
 
@@ -769,7 +917,7 @@ export function TodoPanel({
     if (!activeProjectKey) return;
     const trimmedTitle = capture.title.trim();
     if (!trimmedTitle) {
-      setCaptureError(t("titleRequired"));
+      setCaptureError({ kind: "key", key: "titleRequired" });
       return;
     }
     setCaptureBusy(true);
@@ -793,13 +941,13 @@ export function TodoPanel({
           : {}),
       });
       if (!res.ok) {
-        setCaptureError(translateServerMessage(res.message, locale));
+        setCaptureError(rawNotice(res.message));
         return;
       }
       setCapture(CLOSED_CAPTURE_STATE);
-      setBannerSuccess(t("createdOk", { title: res.todo.title }));
+      setBannerSuccess({ kind: "titled", key: "createdOk", value: res.todo.title });
     } catch (err) {
-      setCaptureError(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
+      setCaptureError(errNotice(err));
     } finally {
       setCaptureBusy(false);
     }
@@ -807,7 +955,7 @@ export function TodoPanel({
 
   async function submitMount(todo: ProjectTodo) {
     if (!capture.agentId) {
-      setCaptureError(t("selectChatRequired"));
+      setCaptureError({ kind: "key", key: "selectChatRequired" });
       return;
     }
     setCaptureBusy(true);
@@ -823,24 +971,50 @@ export function TodoPanel({
         appendNote: capture.note.trim() || undefined,
       });
       if (!res.ok) {
-        setCaptureError(translateServerMessage(res.message, locale));
+        setCaptureError(rawNotice(res.message));
         return;
       }
       setCapture(CLOSED_CAPTURE_STATE);
-      setBannerSuccess(
-        res.appendedToExisting
-          ? t("appendedOk", { title: res.todo.title })
-          : t("linkedOk", { title: res.todo.title }),
-      );
+      setBannerSuccess({
+        kind: "titled",
+        key: res.appendedToExisting ? "appendedOk" : "linkedOk",
+        value: res.todo.title,
+      });
     } catch (err) {
-      setCaptureError(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
+      setCaptureError(errNotice(err));
     } finally {
       setCaptureBusy(false);
     }
   }
 
+  function renderNotice(notice: PanelNotice): string {
+    switch (notice.kind) {
+      case "raw":
+        return translateServerMessage(notice.text, locale);
+      case "drawerSuccess":
+        return resolveAiDrawerSuccessNotice(notice.notice, tShared);
+      case "syncCallback":
+        return resolveSyncCallbackNotice(notice.notice, tShared, locale);
+      case "key":
+        return t(notice.key);
+      case "titled":
+        return notice.key === "baselineConfirmed" || notice.key === "markedRead"
+          ? t(notice.key, { chat: notice.value })
+          : t(notice.key, { title: notice.value });
+    }
+  }
+
   function toggleExpandedAnchors(todoId: string) {
     setExpandedAnchorIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(todoId)) next.delete(todoId);
+      else next.add(todoId);
+      return next;
+    });
+  }
+
+  function toggleExpandedSteps(todoId: string) {
+    setExpandedStepsIds((prev) => {
       const next = new Set(prev);
       if (next.has(todoId)) next.delete(todoId);
       else next.add(todoId);
@@ -874,9 +1048,9 @@ export function TodoPanel({
           theme={theme}
           layout={layout}
           onClose={() => setAiDrawer(null)}
-          onSuccess={(message) => {
+          onSuccess={(notice) => {
             setBannerError(null);
-            setBannerSuccess(message);
+            setBannerSuccess({ kind: "drawerSuccess", notice });
             if (aiDrawer.mode === "sync") {
               setEditingTodoId(null);
             }
@@ -919,10 +1093,21 @@ export function TodoPanel({
     const hasUnsyncedActivity = todo.anchors.some(
       (anchor) => !anchor.archivedAt && anchor.hasUnsyncedActivity,
     );
-    // Prioritize active anchors needing attention; archived anchors always sort after active ones.
+    const isFocusedTodo = Boolean(
+      sortAgentId && todo.anchors.some((anchor) => !anchor.archivedAt && anchor.agentId === sortAgentId),
+    );
+    // Prioritize focused conversation first, then active anchors needing attention; archived anchors last.
     const sortedAnchors = [...todo.anchors].sort((a, b) => {
       const rank = (anchor: TodoAnchor) =>
-        anchor.archivedAt ? 3 : anchor.needsResync ? 0 : anchor.hasUnsyncedActivity ? 1 : 2;
+        anchor.archivedAt
+          ? 4
+          : sortAgentId && anchor.agentId === sortAgentId
+            ? 0
+            : anchor.needsResync
+              ? 1
+              : anchor.hasUnsyncedActivity
+                ? 2
+                : 3;
       const diff = rank(a) - rank(b);
       if (diff !== 0) return diff;
       return b.linkedAt.localeCompare(a.linkedAt);
@@ -933,7 +1118,7 @@ export function TodoPanel({
       .filter((anchor) => !anchor.archivedAt && (anchor.needsResync || anchor.hasUnsyncedActivity)).length;
 
     return (
-      <View style={styles.card}>
+      <View style={[styles.card, isFocusedTodo ? { borderColor: theme.colors.accent } : null]}>
         <View style={[styles.row, { justifyContent: "space-between", alignItems: "flex-start" }]}>
           <Pressable
             accessibilityRole="button"
@@ -945,6 +1130,24 @@ export function TodoPanel({
         </View>
 
         <View style={styles.wrapRow}>
+          {isFocusedTodo ? (
+            <View
+              style={[
+                styles.badge,
+                { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 },
+              ]}
+            >
+              <Text
+                style={{
+                  color: theme.colors.accent,
+                  fontSize: Math.max(10, styles.fontSm - 1),
+                  fontWeight: "600",
+                }}
+              >
+                {t("currentChat")}
+              </Text>
+            </View>
+          ) : null}
           {hasNeedsResync ? (
             <View
               style={[
@@ -1034,41 +1237,74 @@ export function TodoPanel({
           </View>
         ) : null}
 
-        {todo.nextSteps.length > 0 ? (
-          <View style={{ gap: 4 }}>
-            <Text style={styles.metaText}>
-              {t("progress")}{doneSteps}/{todo.nextSteps.length}
-            </Text>
-            {todo.nextSteps.map((step) => (
-              <Pressable
-                key={step.id}
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: step.done }}
-                disabled={readOnly}
-                onPress={() => void handleQuickToggleStep(todo, step.id)}
-                style={[styles.row, { alignItems: "flex-start", paddingVertical: 4 }]}
-              >
-                <Icon
-                  name={step.done ? "CheckSquare" : "Square"}
-                  size={14}
-                  color={step.done ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
-                />
-                <Text
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    lineHeight: styles.fontSm + 5,
-                    fontSize: styles.fontSm,
-                    color: step.done ? theme.colors.foregroundMuted : theme.colors.foreground,
-                    textDecorationLine: step.done ? "line-through" : "none",
-                  }}
+        {todo.nextSteps.length > 0 ? (() => {
+          const pinnedEntry = pinnedDoneByTodo[todo.id];
+          const activePinnedIds =
+            pinnedEntry && todo.revision <= pinnedEntry.revision
+              ? new Set(pinnedEntry.ids)
+              : null;
+          const foldedDoneList = todo.nextSteps.filter(
+            (step) => step.done && !activePinnedIds?.has(step.id),
+          );
+          const inPlaceSteps = todo.nextSteps.filter(
+            (step) => !step.done || Boolean(activePinnedIds?.has(step.id)),
+          );
+          const hiddenDoneCount = Math.max(0, foldedDoneList.length - 2);
+          const stepsExpanded = expandedStepsIds.has(todo.id);
+          const visibleDoneSteps =
+            stepsExpanded || hiddenDoneCount === 0 ? foldedDoneList : foldedDoneList.slice(-2);
+          const shownSteps = [...visibleDoneSteps, ...inPlaceSteps];
+          const isTogglingTodo = togglingTodoIds.has(todo.id);
+          return (
+            <View style={{ gap: 4 }}>
+              <Text style={styles.metaText}>
+                {t("progress")}{doneSteps}/{todo.nextSteps.length}
+              </Text>
+              {hiddenDoneCount > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: stepsExpanded }}
+                  onPress={() => toggleExpandedSteps(todo.id)}
+                  style={{ alignSelf: "flex-start", paddingVertical: 2 }}
                 >
-                  {step.text}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        ) : null}
+                  <Text style={{ color: theme.colors.accent, fontSize: Math.max(10, styles.fontSm - 1) }}>
+                    {stepsExpanded
+                      ? t("collapseDoneSteps")
+                      : t("expandDoneSteps", { count: hiddenDoneCount })}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {shownSteps.map((step) => (
+                <Pressable
+                  key={step.id}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: step.done }}
+                  disabled={readOnly || isTogglingTodo}
+                  onPress={() => void handleQuickToggleStep(todo, step.id)}
+                  style={[styles.row, { alignItems: "flex-start", paddingVertical: 4 }]}
+                >
+                  <Icon
+                    name={step.done ? "CheckSquare" : "Square"}
+                    size={14}
+                    color={step.done ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      lineHeight: styles.fontSm + 5,
+                      fontSize: styles.fontSm,
+                      color: step.done ? theme.colors.foregroundMuted : theme.colors.foreground,
+                      textDecorationLine: step.done ? "line-through" : "none",
+                    }}
+                  >
+                    {step.text}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          );
+        })() : null}
 
         {shownAnchors.length > 0 ? (
           <View style={{ gap: 4 }}>
@@ -1354,6 +1590,7 @@ export function TodoPanel({
   return (
     <View style={styles.root}>
       <FlatList
+        ref={flatListRef as never}
         data={visibleTodos}
         keyExtractor={(item) => item.id}
         renderItem={renderCard}
@@ -1395,13 +1632,13 @@ export function TodoPanel({
 
             {bannerError ? (
               <View style={styles.bannerError}>
-                <Text style={styles.errorText}>{translateServerMessage(bannerError, locale)}</Text>
+                <Text style={styles.errorText}>{renderNotice(bannerError)}</Text>
               </View>
             ) : null}
 
             {bannerSuccess ? (
               <View style={styles.bannerOk}>
-                <Text style={styles.okText}>{translateServerMessage(bannerSuccess, locale)}</Text>
+                <Text style={styles.okText}>{renderNotice(bannerSuccess)}</Text>
               </View>
             ) : null}
           </View>
@@ -1424,46 +1661,15 @@ export function TodoPanel({
         }}
       >
         <Modal.Content scrollable={false}>
-          <View style={{ flex: 1, minHeight: 0, padding: 16, gap: 10 }}>
-            <View style={styles.row}>
-              <Pressable
-                accessibilityRole="button"
-                style={[styles.chip, capture.mode === "create" ? styles.chipActive : null, { flex: 1, alignItems: "center" }]}
-                onPress={() =>
-                  setCapture((prev) => ({
-                    ...prev,
-                    mode: "create",
-                    onlyLinkedToAgent: false,
-                    selectedTodoId: null,
-                  }))
-                }
-              >
-                <Text style={capture.mode === "create" ? styles.chipTextActive : styles.chipText}>
-                  {t("tabCreate")}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                style={[styles.chip, capture.mode === "mount" ? styles.chipActive : null, { flex: 1, alignItems: "center" }]}
-                onPress={() =>
-                  setCapture((prev) => ({
-                    ...prev,
-                    mode: "mount",
-                    selectedTodoId: null,
-                  }))
-                }
-              >
-                <Text style={capture.mode === "mount" ? styles.chipTextActive : styles.chipText}>
-                  {t("tabMount")}
-                </Text>
-              </Pressable>
-            </View>
-
+          <View style={{ flex: 1, minHeight: 0, paddingHorizontal: 12, paddingTop: 16, paddingBottom: 12, gap: 10 }}>
             {captureError ? (
-              <Text style={styles.errorText}>{translateServerMessage(captureError, locale)}</Text>
+              <Text style={[styles.errorText, { paddingHorizontal: 4 }]}>{renderNotice(captureError)}</Text>
             ) : null}
 
-            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 10, paddingBottom: 16 }}>
+            <ScrollView
+              style={{ flex: 1 }}
+              contentContainerStyle={{ gap: 10, paddingHorizontal: 4, paddingTop: 3, paddingBottom: 16 }}
+            >
               <View style={{ gap: 6 }}>
                 <View style={[styles.row, { justifyContent: "space-between" }]}>
                   <Text style={styles.metaText}>
@@ -1561,7 +1767,10 @@ export function TodoPanel({
                             accessibilityState={{ selected }}
                             disabled={captureBusy || readOnly}
                             onPress={() =>
-                              setCapture((prev) => ({ ...prev, selectedTodoId: todo.id }))
+                              setCapture((prev) => ({
+                                ...prev,
+                                selectedTodoId: prev.selectedTodoId === todo.id ? null : todo.id,
+                              }))
                             }
                             style={[
                               styles.card,

@@ -342,10 +342,32 @@ export const secretsMaskStatusOutputSchema = z.discriminatedUnion("ok", [
     ok: z.literal(true),
     backend: z.enum(["dpapi", "file_0600"]),
     statuses: z.record(z.string(), secretMaskStatusSchema),
+    settingsRevision: z.string().optional(),
   }),
   z.object({
     ok: z.literal(false),
     code: aiErrorCodeSchema,
+    message: z.string(),
+  }),
+]);
+
+export const llmListModelsOutputSchema = z.discriminatedUnion("ok", [
+  z.object({
+    ok: z.literal(true),
+    targetHost: z.string(),
+    latencyMs: z.number().nonnegative(),
+    models: z.array(
+      z.object({
+        id: z.string(),
+        label: z.string().optional(),
+      }),
+    ),
+  }),
+  z.object({
+    ok: z.literal(false),
+    code: aiErrorCodeSchema,
+    latencyMs: z.number().nonnegative().optional(),
+    targetHost: z.string().optional(),
     message: z.string(),
   }),
 ]);
@@ -553,6 +575,17 @@ export const llmTestProfileRpc = defineRpc({
   output: llmTestProfileOutputSchema,
 });
 
+export const llmListModelsRpc = defineRpc({
+  name: "llm.list-models",
+  input: z.object({
+    protocol: z.enum(["openai_compatible", "anthropic", "ollama"]),
+    baseUrl: z.string().min(1),
+    apiKey: z.string().optional(),
+    profileId: z.string().optional(),
+  }),
+  output: llmListModelsOutputSchema,
+});
+
 export const ALL_SUBSCRIPTION_CONTRACTS = [todosWatchSubscription] as const;
 
 export const ALL_RPC_CONTRACTS = [
@@ -570,6 +603,7 @@ export const ALL_RPC_CONTRACTS = [
   secretsClearKeyRpc,
   secretsMaskStatusRpc,
   llmTestProfileRpc,
+  llmListModelsRpc,
 ] as const;
 
 export type StoreHealth = z.infer<typeof storeHealthSchema>;
@@ -590,3 +624,4 @@ export type SecretsSetKeyOutput = z.infer<typeof secretsSetKeyOutputSchema>;
 export type SecretsClearKeyOutput = z.infer<typeof secretsClearKeyOutputSchema>;
 export type SecretsMaskStatusOutput = z.infer<typeof secretsMaskStatusOutputSchema>;
 export type LlmTestProfileOutput = z.infer<typeof llmTestProfileOutputSchema>;
+export type LlmListModelsOutput = z.infer<typeof llmListModelsOutputSchema>;

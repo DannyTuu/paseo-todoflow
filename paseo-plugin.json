@@ -4,9 +4,22 @@
   "description": "TodoFlow: local-first task tracking with 1:N agent linking, archived conversation handling, incremental AI sync, and L2 project context awareness",
   "icon": "assets/icon.png",
   "media": [
-    "assets/en/04-progress.png"
+    "assets/en/04-progress.png",
+    "assets/en/01-projects.png",
+    "assets/en/02-capture.png",
+    "assets/en/03-link.png"
   ],
   "translations": {
+    "zh": {
+      "name": "TodoFlow",
+      "description": "本地优先的任务跟进插件：支持 1:N 对话关联、归档会话保护、动态计划进度与对话完成自动 AI 同步。",
+      "media": [
+        "assets/zh-CN/04-progress.png",
+        "assets/zh-CN/01-projects.png",
+        "assets/zh-CN/02-capture.png",
+        "assets/zh-CN/03-link.png"
+      ]
+    },
     "zh-CN": {
       "name": "TodoFlow",
       "description": "本地优先的任务跟进插件：支持 1:N 对话关联、归档会话保护、动态计划进度与对话完成自动 AI 同步。",

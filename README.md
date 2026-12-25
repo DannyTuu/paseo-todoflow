@@ -1,82 +1,93 @@
 # TodoFlow
 
-**在 [Paseo](https://paseo.sh/) 里，用一张任务卡跟进多个 Agent 会话。**
+**English** | [简体中文](./README.zh-CN.md)
 
-把排查问题、编写代码和验证结果的对话关联到同一张卡。会话有新进展时，卡片会显示提醒，点击会话标题就能回到原始对话。已归档的关联对话会保留记录并标记为「已归档」，停止同步检测。
+**Track multiple Agent chats with a single task card in [Paseo](https://paseo.sh/).**
 
-任务默认保存在运行 Paseo 的主机上。手动记录和关联管理都不需要配置 AI 模型。
+Link debugging, implementation, and verification chats to the same card. When a linked chat has new activity, the card highlights an alert and lets you jump straight back to the original conversation. Archived chats keep their record with an **Archived** badge and stop sync checks.
 
-## 界面预览
+Tasks are stored locally on the host running Paseo. Manual task tracking and chat linking work out of the box without configuring any AI model.
 
-![跟进任务进度](assets/zh-CN/04-progress.png)
+## Preview
 
-| 任务面板 | 快速新建 | 挂载已有 |
+![Track Task Progress](assets/en/04-progress.png)
+
+| Task Panel | Quick Capture | Linked Chats |
 | --- | --- | --- |
-| ![切换项目视图](assets/zh-CN/01-projects.png) | ![从对话创建任务](assets/zh-CN/02-capture.png) | ![把对话关联到已有任务](assets/zh-CN/03-link.png) |
+| ![Switch Project Views](assets/en/01-projects.png) | ![Create Tasks from Chat](assets/en/02-capture.png) | ![Link Multiple Chats Safely](assets/en/03-link.png) |
 
-## 安装
+## Installation
 
-需要 **Paseo 0.21.4 或更高版本**。插件以运行 Paseo daemon 的用户权限执行。确认信任源码后，在该主机上运行以下命令。
+Requires **Paseo 0.21.4 or later**. The plugin runs with the privileges of the user running the Paseo daemon. After reviewing and trusting the source code, install it on that host:
 
 ```sh
 paseo plugin install github:DannyTuu/paseo-todoflow --ref main
 paseo plugin ls todoflow
 ```
 
-看到 `running` 后，在工作区的命令中心搜索 **打开 TodoFlow**，或点击 Agent 对话输入框旁的 **TodoFlow**。面板右上角提供设置按钮，可快速跳转到插件设置。
+Once status shows `running`, search **Open TodoFlow** in the workspace Command Center, or click **TodoFlow** beside the Agent chat composer. The settings button in the top-right corner of the panel jumps straight to plugin settings.
 
-如果显示 `disabled`，请在 **Settings → Plugins** 检查全局插件开关和 TodoFlow 开关。如果加载失败，运行 `paseo plugin logs todoflow` 查看原因。更多安装方式见 [Paseo 插件文档](https://paseo.sh/docs/reference/plugins#plugin-sources)。
+If it shows `disabled`, check both the global plugins switch and the TodoFlow toggle in **Settings → Plugins**. If loading fails, run `paseo plugin logs todoflow` for details. See the [Paseo Plugins documentation](https://paseo.sh/docs/reference/plugins#plugin-sources) for other installation sources.
 
-## 从一条任务开始
+## Start with a Task
 
-假设你在一个会话里排查登录超时，又在另一个会话里验证修复。
+Suppose you debug a login timeout in one chat and verify the fix in another:
 
-1. 在排查会话中点击 **TodoFlow**，输入标题「修复登录超时」，选择 **创建并关联当前对话**。
-2. 在同一项目的验证会话中点击 **TodoFlow → 挂载已有**，选中刚才的任务后点击 **确认挂载到选中任务**。
-3. 在验证会话的输入框里提交一条进度记录。
+1. In the debugging chat, click **TodoFlow** beside the composer, enter the title `Fix login timeout`, and click **Create & link this chat**.
+2. In the verification chat for the same project, open the task card, click **Edit**, and use **Link current chat** (or **Choose chat**) to attach the second conversation.
+3. Submit a progress update directly from the chat input:
 
    ```text
-   /todo 已复现弱网超时，修复后重试成功，还需回归首次登录。
+   /todo Reproduced weak-network timeout; retry succeeds after fix, first-time login check pending.
    ```
 
-4. 打开任务卡，查看两个关联会话。点击 **编辑**，把「回归首次登录」加入后续计划，完成后勾选。
+4. Open the task card to view both linked chats, check off completed plan steps, or click **Edit** to add follow-up steps and tags.
 
-**`/todo` 会写到哪里？** 带上进展说明时，TodoFlow 根据当前会话在本项目中关联的未归档任务数决定下一步。
+**Where does `/todo` write?** When given a progress note, TodoFlow chooses the action based on how many active (non-archived) tasks in the current project are linked to this chat:
 
-| 关联的活跃任务 | 执行结果 |
+| Active Linked Tasks | Behavior |
 | --- | --- |
-| 0 条 | 打开新建表单，预填进展说明 |
-| 1 条 | 直接把说明追加到该任务 |
-| 多条 | 打开任务选择面板，由你指定目标 |
+| 0 | Opens the new task modal with the note prefilled |
+| 1 | Appends the note directly to that task |
+| 2+ | Opens the task selector modal so you can pick the target |
 
-在面板中可切换 **当前项目** 和 **全部项目**，并按标签筛选。
+In the panel, switch between **Current project** and **All projects**, and filter tasks by tags.
 
-## 用 AI 整理进度（可选）
+## Optional AI Progress Sync
 
-在 **Settings → Plugins → TodoFlow** 中选择 **新增模型方案**，填写协议、`baseUrl` 和模型名。支持 OpenAI 兼容接口、Anthropic 和 Ollama，并可设置全局默认方案。
+In **Settings → Plugins → TodoFlow**, click **Add model profile** to configure an AI provider:
 
-**AI 新建** 默认提取最近 10 轮对话，可切换为当前模型分段或全部有效历史。超出输入或分页上限时优先保留近期对话。草稿会概括主要目标和关键步骤，勾选表示已完成，未勾选的步骤也会保留。审核后点击 **创建任务** 保存。
+- **Paseo configured (No key)**: Reuse a logged-in Paseo provider with zero API key setup (runs via a background Agent in an empty temporary folder with tools denied).
+- **Custom HTTP APIs**: Connect **OpenAI-compatible**, **Anthropic**, or **Ollama** endpoints with built-in model detection (**Detect models**), and choose a global default profile.
 
-**AI 同步** 从关联会话上次同步的位置继续读取，不受 10 轮限制。设置页默认开启 **对话完成自动 AI 同步**：每轮对话完成后会自动防抖调用已配置的模型更新关联任务并推进游标；遇到未配置模型、超长首轮或冲突时会安全跳过并保留提醒。手动点击 **AI 同步** 时默认开启 **一键 AI 同步**，会在按钮内原地显示进度并直接应用标题、进度、已完成步骤和新增计划的建议；若要在每次发送及应用前审核，请在 TodoFlow 设置里关闭该开关。
+**New with AI** always opens the preview and review drawer before creating a task. By default it reads the most recent 10 turns (switchable to the current model segment or all valid history, keeping recent turns when input or page limits apply). Checked steps indicate completed items, and unchecked steps are kept as upcoming plan items.
 
-| 上下文 | 默认使用场景 | 发送范围 |
+**AI sync** continues incrementally from each linked chat's last synced cursor without the 10-turn limit. You can pick from three **AI sync modes** in Settings:
+
+| AI Sync Mode | Behavior |
+| --- | --- |
+| **Auto sync** (default) | Automatically updates linked tasks after each chat turn finishes (L1 for cloud / L2 for local) and advances the cursor; manual **AI sync** also applies directly. Safely skips when no model is configured, on oversized first turns, or on conflicts. |
+| **Manual one-click** | Only marks an unread dot after turns without spending quota; clicking **AI sync** applies updates directly with the default profile. |
+| **Manual with review** | Only marks an unread dot after turns; clicking **AI sync** opens the preview drawer so you can inspect the outbound payload and select each change before applying. |
+
+Context sent to the model depends on the target host and can be changed in the review drawer:
+
+| Context Level | Default Target | Outbound Payload |
 | --- | --- | --- |
-| L1 · 仅对话 | 公网模型 | 所选对话内容，同步时还包含当前任务信息 |
-| L2 · 轻量项目感知 | 回环或私网地址 | 在 L1 基础上，按可用空间加入目录结构、Git 状态、近期提交或 README 片段 |
+| **L1 · Chat only** | Cloud / external hosts | Selected chat turns, plus the current task card when syncing |
+| **L2 · Light project context** | Loopback / private hosts | Everything in L1 plus read-only project summary (directory tree, Git status, recent commits, or README snippet) within budget |
 
-手动审核时可切换上下文级别，核对目标地址、模型和完整正文，再点击 **确认并生成建议**。同步时，AI 判断已完成的步骤会预先勾选，可取消，其他变更按需选择后点击 **应用选中更改**。
+## Local Data & API Keys
 
-## 数据与密钥
+Tasks are saved on the daemon host at `<PASEO_HOME>/plugin-data/todoflow/todos.json`. Keep this file when backing up tasks.
 
-任务保存在 daemon 主机的 `<PASEO_HOME>/plugin-data/todoflow/todos.json`。备份任务时请保留这个文件。
+When using a custom HTTP provider that requires an API key, enter the key directly in the TodoFlow Settings form. Keys are stored separately in `secrets.json` and never written to Settings, `todos.json`, or logs. Windows encrypts keys with the current user's DPAPI; Unix stores the file with `0600` permissions (directory `0700`) **without encrypting file contents**.
 
-需要 API Key 时，可以填写 daemon 进程可读取的环境变量名，例如 `OPENAI_API_KEY`。通过界面录入的密钥单独保存在 `secrets.json` 中。Windows 使用当前用户的 DPAPI 加密，Unix 使用 `0600` 文件权限，**不加密文件内容**。
+## Updating & Local Development
 
-## 更新与本地开发
+Users who installed from GitHub can run `paseo plugin update todoflow` to check for and confirm updates.
 
-从 GitHub 安装的用户可运行 `paseo plugin update todoflow` 检查更新并确认安装。
-
-如需修改源码，在 daemon 主机上克隆仓库，从本地目录安装。若已安装同名插件，请勿重复安装。
+To develop locally, clone the repository on the daemon host and install from the local directory (avoid installing twice if a plugin with the same ID is already installed):
 
 ```sh
 git clone https://github.com/DannyTuu/paseo-todoflow.git
@@ -86,4 +97,4 @@ npm run typecheck
 paseo plugin install .
 ```
 
-修改本地源码后，运行 `npm run typecheck` 和 `paseo plugin reload todoflow`。公开仓库中的 `npm test` 仅执行 TypeScript 类型检查。
+After editing local source files, run `npm run typecheck` and `paseo plugin reload todoflow`. In this public repository, `npm test` runs TypeScript type checking.

@@ -17,7 +17,15 @@ import {
   todosUpdateRpc,
 } from "../shared/contracts";
 import type { PlanStep, ProjectTodo, TodoAnchor } from "../shared/schema";
-import { translateServerMessage } from "./i18n";
+import {
+  errNotice,
+  rawNotice,
+  resolveSyncCallbackNotice,
+  sharedNoticeMessages,
+  translateServerMessage,
+  type RawNotice,
+  type SyncCallbackNotice,
+} from "./i18n";
 import {
   formatShortDate,
   makeStepId,
@@ -33,8 +41,11 @@ const editorMessages = defineTranslations({
       titleRequired: "Task title cannot be empty.",
       saved: "Saved (rev {{rev}})",
       linkedOk: "Chat linked.",
-      baselineConfirmed: "Confirmed new baseline for \"{{chat}}\" (card rev {{rev}} unchanged).",
-      markedRead: "Marked \"{{chat}}\" as read (card rev {{rev}} unchanged).",
+      baselineConfirmedPrefix: "Confirmed new baseline for \"",
+      baselineConfirmedMid: "\" (card rev ",
+      markedReadPrefix: "Marked \"",
+      markedReadMid: "\" as read (card rev ",
+      cardRevUnchangedSuffix: " unchanged).",
       unlinkedOk: "Chat unlinked.",
       backToList: "Back",
       editHeader: "Edit task · rev {{rev}}",
@@ -92,8 +103,11 @@ const editorMessages = defineTranslations({
       titleRequired: "任务标题不能为空。",
       saved: "已保存（rev {{rev}}）",
       linkedOk: "已关联会话。",
-      baselineConfirmed: "已确认「{{chat}}」新基线（未改变卡片 rev {{rev}}）。",
-      markedRead: "已标记「{{chat}}」为已阅（未改变卡片 rev {{rev}}）。",
+      baselineConfirmedPrefix: "已确认「",
+      baselineConfirmedMid: "」新基线（未改变卡片 rev ",
+      markedReadPrefix: "已标记「",
+      markedReadMid: "」为已阅（未改变卡片 rev ",
+      cardRevUnchangedSuffix: "）。",
       unlinkedOk: "已移除关联会话。",
       backToList: "返回列表",
       editHeader: "编辑任务 · rev {{rev}}",
@@ -202,6 +216,27 @@ function AgentOptionRow({
   );
 }
 
+type EditorNotice =
+  | RawNotice
+  | { readonly kind: "syncCallback"; readonly notice: SyncCallbackNotice }
+  | {
+      readonly kind: "baseline";
+      readonly confirmed: boolean;
+      readonly chat: string;
+      readonly rev: number;
+    }
+  | {
+      readonly kind: "key";
+      readonly key:
+        | "reloaded"
+        | "maxSteps"
+        | "titleRequired"
+        | "linkedOk"
+        | "unlinkedOk"
+        | "saveOrRefreshBeforeSync";
+    }
+  | { readonly kind: "saved"; readonly rev: number };
+
 export interface TodoCardEditorProps {
   todo: ProjectTodo;
   workspaceId: string;
@@ -217,7 +252,7 @@ export interface TodoCardEditorProps {
   onOpenAiSync?: (
     agentId: string,
     agentTitle?: string | null,
-  ) => Promise<{ ok: boolean; message: string; todo?: ProjectTodo } | void> | void;
+  ) => Promise<{ ok: boolean; notice: SyncCallbackNotice; todo?: ProjectTodo } | void> | void;
 }
 
 export function TodoCardEditor({
@@ -235,6 +270,7 @@ export function TodoCardEditor({
   onOpenAiSync,
 }: TodoCardEditorProps) {
   const { t, locale } = useTranslation(editorMessages);
+  const { t: tShared } = useTranslation(sharedNoticeMessages);
   const updateTodo = useRpc(todosUpdateRpc);
   const linkAgent = useRpc(todosLinkAgentRpc);
   const markRead = useRpc(todosMarkReadRpc);
@@ -251,9 +287,9 @@ export function TodoCardEditor({
 
   const [busy, setBusy] = useState(false);
   const [markingAgentId, setMarkingAgentId] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<EditorNotice | null>(null);
   const [conflictRev, setConflictRev] = useState<number | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<EditorNotice | null>(null);
 
   const workspaceAgentRefs = useAgents({
     where: (agent) => agent.workspaceId === workspaceId && !agent.background,
@@ -450,14 +486,14 @@ export function TodoCardEditor({
     setNextSteps(todo.nextSteps);
     setConflictRev(null);
     setErrorMsg(null);
-    setStatusMsg(t("reloaded"));
+    setStatusMsg({ kind: "key", key: "reloaded" });
   }
 
   function addStep() {
     const trimmed = newStepText.trim();
     if (!trimmed) return;
     if (nextSteps.length >= 100) {
-      setErrorMsg(t("maxSteps"));
+      setErrorMsg({ kind: "key", key: "maxSteps" });
       return;
     }
     setNextSteps((prev) => [
@@ -505,7 +541,7 @@ export function TodoCardEditor({
   async function handleSave() {
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
-      setErrorMsg(t("titleRequired"));
+      setErrorMsg({ kind: "key", key: "titleRequired" });
       return;
     }
     const cleanedSteps = nextSteps
@@ -535,15 +571,15 @@ export function TodoCardEditor({
         if (result.code === "conflict") {
           setConflictRev(result.currentRevision ?? todo.revision);
         }
-        setErrorMsg(result.message);
+        setErrorMsg(rawNotice(result.message));
         return;
       }
       setBaseRevision(result.todo.revision);
       setNextSteps(result.todo.nextSteps);
       setTagsText(result.todo.tags.join(", "));
-      setStatusMsg(t("saved", { rev: result.todo.revision }));
+      setStatusMsg({ kind: "saved", rev: result.todo.revision });
     } catch (err) {
-      setErrorMsg(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
+      setErrorMsg(errNotice(err));
     } finally {
       setBusy(false);
     }
@@ -567,14 +603,14 @@ export function TodoCardEditor({
         if (result.code === "conflict") {
           setConflictRev(result.currentRevision ?? todo.revision);
         }
-        setErrorMsg(result.message);
+        setErrorMsg(rawNotice(result.message));
         return;
       }
       setBaseRevision(result.todo.revision);
       setShowAgentPicker(false);
-      setStatusMsg(t("linkedOk"));
+      setStatusMsg({ kind: "key", key: "linkedOk" });
     } catch (err) {
-      setErrorMsg(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
+      setErrorMsg(errNotice(err));
     } finally {
       setBusy(false);
     }
@@ -594,18 +630,19 @@ export function TodoCardEditor({
         confirmBaselineReset: anchor.needsResync,
       });
       if (!result.ok) {
-        setErrorMsg(result.message);
+        setErrorMsg(rawNotice(result.message));
         return;
       }
       // Deliberately keep baseRevision untouched: mark-read only bumps storeRevision, never todo.revision.
       const chat = anchor.chatTitle || anchor.agentId;
-      setStatusMsg(
-        anchor.needsResync
-          ? t("baselineConfirmed", { chat, rev: baseRevision })
-          : t("markedRead", { chat, rev: baseRevision }),
-      );
+      setStatusMsg({
+        kind: "baseline",
+        confirmed: Boolean(anchor.needsResync),
+        chat,
+        rev: baseRevision,
+      });
     } catch (err) {
-      setErrorMsg(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
+      setErrorMsg(errNotice(err));
     } finally {
       setMarkingAgentId((prev) => (prev === anchor.agentId ? null : prev));
     }
@@ -627,13 +664,13 @@ export function TodoCardEditor({
         if (result.code === "conflict") {
           setConflictRev(result.currentRevision ?? todo.revision);
         }
-        setErrorMsg(result.message);
+        setErrorMsg(rawNotice(result.message));
         return;
       }
       setBaseRevision(result.todo.revision);
-      setStatusMsg(t("unlinkedOk"));
+      setStatusMsg({ kind: "key", key: "unlinkedOk" });
     } catch (err) {
-      setErrorMsg(translateServerMessage(err instanceof Error ? err.message : String(err), locale));
+      setErrorMsg(errNotice(err));
     } finally {
       setBusy(false);
     }
@@ -653,14 +690,29 @@ export function TodoCardEditor({
         if (result.code === "conflict") {
           setConflictRev(result.currentRevision ?? todo.revision);
         }
-        setErrorMsg(result.message);
+        setErrorMsg(rawNotice(result.message));
         return;
       }
       onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errNotice(err));
     } finally {
       setBusy(false);
+    }
+  }
+
+  function renderNotice(notice: EditorNotice): string {
+    switch (notice.kind) {
+      case "raw":
+        return translateServerMessage(notice.text, locale);
+      case "syncCallback":
+        return resolveSyncCallbackNotice(notice.notice, tShared, locale);
+      case "baseline":
+        return `${notice.confirmed ? t("baselineConfirmedPrefix") : t("markedReadPrefix")}${notice.chat}${notice.confirmed ? t("baselineConfirmedMid") : t("markedReadMid")}${notice.rev}${t("cardRevUnchangedSuffix")}`;
+      case "saved":
+        return t("saved", { rev: notice.rev });
+      case "key":
+        return t(notice.key);
     }
   }
 
@@ -706,10 +758,10 @@ export function TodoCardEditor({
 
       {errorMsg ? (
         <View style={styles.errorBox}>
-          <Text style={styles.dangerText}>{translateServerMessage(errorMsg, locale)}</Text>
+          <Text style={styles.dangerText}>{renderNotice(errorMsg)}</Text>
         </View>
       ) : null}
-      {statusMsg ? <Text style={styles.okText}>{translateServerMessage(statusMsg, locale)}</Text> : null}
+      {statusMsg ? <Text style={styles.okText}>{renderNotice(statusMsg)}</Text> : null}
 
       <View style={styles.card}>
         <Text style={styles.label}>{t("titleLabel")}</Text>
@@ -1005,7 +1057,7 @@ export function TodoCardEditor({
                               tagsText !== todo.tags.join(", ") ||
                               progressNote !== todo.progressNote || newStepText.trim() ||
                               JSON.stringify(nextSteps) !== JSON.stringify(todo.nextSteps)) {
-                              setErrorMsg(t("saveOrRefreshBeforeSync"));
+                              setErrorMsg({ kind: "key", key: "saveOrRefreshBeforeSync" });
                               return;
                             }
                             setErrorMsg(null);
@@ -1013,7 +1065,7 @@ export function TodoCardEditor({
                             void Promise.resolve(onOpenAiSync(anchor.agentId, anchor.chatTitle ?? null)).then((res) => {
                               if (!res) return;
                               if (!res.ok) {
-                                setErrorMsg(res.message);
+                                setErrorMsg({ kind: "syncCallback", notice: res.notice });
                                 return;
                               }
                               if (res.todo) {
@@ -1024,7 +1076,7 @@ export function TodoCardEditor({
                                 setNextSteps(res.todo.nextSteps);
                                 setConflictRev(null);
                               }
-                              setStatusMsg(res.message);
+                              setStatusMsg({ kind: "syncCallback", notice: res.notice });
                             });
                           }}
                         >
