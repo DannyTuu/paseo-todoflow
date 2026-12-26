@@ -102,7 +102,6 @@ const MINIMAL_GIT_ENV_KEYS = new Set([
   "PROGRAMFILES(X86)",
   "COMMONPROGRAMFILES",
   "LANG",
-  "LC_ALL",
   "LC_CTYPE",
   "TERM",
   "XDG_CONFIG_HOME",
@@ -118,6 +117,8 @@ export function createMinimalGitEnv(sourceEnv: NodeJS.ProcessEnv = process.env):
       env[key] = value;
     }
   }
+  // Project identity checks match Git's English diagnostics for non-repos and bare repos.
+  env.LC_ALL = "C";
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_OPTIONAL_LOCKS = "0";
   return env;
