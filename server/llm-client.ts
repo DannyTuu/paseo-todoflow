@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { AiErrorCode } from "../shared/contracts";
 import {
   aiNewModelOutputSchema,
@@ -8,6 +8,8 @@ import {
   type LlmProfile,
 } from "../shared/schema";
 import { inspectTargetUrl } from "./secrets";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 
 export const MAX_LLM_RESPONSE_BYTES = 2 * 1024 * 1024;
 

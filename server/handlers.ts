@@ -1,7 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
   RECENT_TURN_LIMIT,
   aiApplyDiffRpc,
@@ -47,6 +46,7 @@ import {
   validateCapturedRangeOrEpoch,
 } from "./timeline";
 
+type PaseoApi = PluginHandlerContext["paseo"];
 type SettingsSchema = (typeof pluginSettingsDefinition)["schema"];
 
 export interface RegisterServerOptions {

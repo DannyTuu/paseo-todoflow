@@ -1,5 +1,8 @@
-import type { PaseoAgentTimelineHandle, PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TodoAnchor } from "../shared/schema";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+type PaseoAgentTimelineHandle = ReturnType<PaseoApi["agents"]["ref"]>["timeline"];
 
 export type FetchAgentTimelinePayload = Awaited<ReturnType<PaseoAgentTimelineHandle["refetch"]>>;
 export type TimelineEntryPayload = FetchAgentTimelinePayload["entries"][number];

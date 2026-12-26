@@ -3,8 +3,7 @@ import crypto from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import type { AiErrorCode } from "../shared/contracts";
 import type {
   AiNewModelOutput,
@@ -18,6 +17,8 @@ import { createMinimalGitEnv, isPathStrictlyInside, isSamePath, type ProjectIden
 import { inspectTargetUrl, type SecretsStore } from "./secrets";
 import type { TodoStore } from "./store";
 import { readTimelineHead, validateCapturedRangeOrEpoch } from "./timeline";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 
 export const PREVIEW_TTL_MS = 5 * 60 * 1000;
 export const DRAFT_TTL_MS = 15 * 60 * 1000;
